@@ -30,9 +30,9 @@ const DT = 1 / TICK;
 const SUB = 2;                // adim basina fizik alt adimi (60 Hz carpisma)
 const SDT = DT / SUB;
 
-const W = 1400, H = 800;      // saha (game.js ile ayni olmali)
+// Saha boyutlari: kucuk, orta, buyuk (game.js ile ayni olmali)
+const FIELDS = [[1050, 640], [1400, 800], [1750, 960]];
 const GOAL_HALF = 110, GOAL_DEPTH = 62;
-const GY1 = H / 2 - GOAL_HALF, GY2 = H / 2 + GOAL_HALF;
 const PR = 22, BR = 13, POST_R = 5;
 const OUT = 36;               // oyuncu cizginin bu kadar disina cikabilir
 const CIRCLE = 120;
@@ -42,13 +42,14 @@ const WALK = 235, SPRINT = 335, ACCEL = 9, TURN = 13;
 const KICK_REACH = PR + BR + 18, DRIBBLE_REACH = PR + BR + 14;
 const CHARGE_TIME = 0.8;
 
-const MATCH_TIME = 180, GOAL_LIMIT = 5;
+const MAX_MINUTES = 15, MAX_GOALS = 20;              // gol 0 = sinirsiz
+const TACKLE_TIME = 0.26, TACKLE_SPEED = 540, TACKLE_CD = 1.1, TACKLE_REACH = PR + BR + 20;
 const GOAL_PAUSE = 2, COUNTDOWN = 3, END_PAUSE = 7, KICKOFF_MAX = 6;
 
 const MAX_TEAM = 5, MAX_SPEC = 10, MAX_ROOMS = 25;
 
 const WARM = 0, COUNT = 1, KICKOFF = 2, PLAY = 3, GOAL = 4, END = 5;
-const EV_KICK = 1, EV_BOUNCE = 2, EV_GOAL = 3, EV_WHISTLE = 4, EV_END = 5;
+const EV_KICK = 1, EV_BOUNCE = 2, EV_GOAL = 3, EV_WHISTLE = 4, EV_END = 5, EV_STEAL = 6;
 
 // characterId: 0 Thanos, 1 Baristo, 2 Ozi, 3 Usman, 4 Sercu, 5 Misafir, 6 bot kaleci
 const GUEST = 5, KEEPER = 6;
@@ -57,7 +58,8 @@ const KEEPER_ZONE = 260;      // topu almak icin kaleden bu kadar uzaklasabilir
 const KEEPER_REACH = 58;      // eliyle uzanabildigi top yuksekligi
 const CATCH_SPEED = 640;      // bundan sert sutlari tutamaz, celer
 // Kirmizi (sol) takima gore santra dizilisi; mavi icin aynalanir
-const SLOTS = [[W / 2 - 145, H / 2], [430, 230], [430, 570], [190, H / 2], [540, 130]];
+// (saha genisligi/yuksekligine oran)
+const SLOTS = [[0.395, 0.5], [0.307, 0.29], [0.307, 0.71], [0.136, 0.5], [0.386, 0.16]];
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 
@@ -72,7 +74,10 @@ class Room {
     this.tick = 0;
     this.phase = WARM;
     this.timer = 0;
-    this.clock = MATCH_TIME;
+    this.size = 1; this.minutes = 3; this.goals = 5;   // oda ayarlari
+    this.owner = null;                                 // ayarlari degistiren uye
+    this.setField(1);
+    this.clock = this.minutes * 60;
     this.score = [0, 0];
     this.kickTeam = 0;
     this.warmGoal = false;
@@ -80,7 +85,49 @@ class Room {
     this.bounceCd = 0;
     this.queue = [];                // bu adimin olaylari
     this.keeper = null;             // eksik takimin bot kalecisi
-    this.ball = { x: W / 2, y: H / 2, z: 0, vx: 0, vy: 0, vz: 0 };
+    this.ball = { x: this.f.W / 2, y: this.f.H / 2, z: 0, vx: 0, vy: 0, vz: 0 };
+  }
+
+  setField(size) {
+    const [W, H] = FIELDS[size];
+    this.size = size;
+    this.f = { W, H, GY1: H / 2 - GOAL_HALF, GY2: H / 2 + GOAL_HALF };
+  }
+  get idle() { return this.phase === WARM || (this.phase === GOAL && this.warmGoal); }   // mac oynanmiyor
+  get live() { return this.count(0) > 0 && this.count(1) > 0; }
+
+  configure(size, minutes, goals) {
+    const resized = size !== this.size;
+    this.minutes = minutes; this.goals = goals;
+    this.clock = minutes * 60;
+    this.setField(size);
+    if (resized) { this.phase = WARM; this.warmGoal = false; this.lineUp(); }
+    this.roster();
+  }
+
+  toWarm() {
+    this.phase = WARM; this.warmGoal = false;
+    this.score = [0, 0];
+    this.clock = this.minutes * 60;
+    this.lineUp();
+  }
+
+  // Oyuncu takim degistirir / izleyiciye gecer
+  switchTeam(m, team) {
+    if (m.team === team || this.count(team) >= (team === 2 ? MAX_SPEC : MAX_TEAM)) return false;
+    const i = this.players.indexOf(m);
+    if (i >= 0) this.players.splice(i, 1);
+    if (this.lastTouch === m) this.lastTouch = null;
+    if (this.keeper && this.keeper.passTo === m) this.keeper.passTo = null;
+    m.team = team; m.ix = m.iy = 0; m.holding = m.sprint = false;
+    if (team < 2) {
+      m.characterId = this.freeChar(m.wantChar);
+      this.players.push(m);
+      this.place(m, this.count(team) - 1);
+    }
+    this.syncKeeper();
+    this.roster();
+    return true;
   }
 
   count(team) {
@@ -106,13 +153,16 @@ class Room {
       ix: 0, iy: 0, sprint: false, holding: false,
       charge: 0, kickBuf: 0, kickPow: 0, kickCd: 0, kickAnim: 0,
       noDribble: 0, stamina: 100, tired: false,
+      tackling: false, tackleT: 0, tackleCd: 0, stun: 0, robT: 0, tx: 0, ty: 0,
       holdT: 0, passTo: null, passT: 0              // yalnizca kaleci kullanir
     };
   }
 
   add(socket, name, team, characterId) {
     const m = this.create(socket.id, name, team, team < 2 ? this.freeChar(characterId) : characterId);
+    m.wantChar = characterId;
     this.members.set(socket.id, m);
+    if (!this.owner) this.owner = m;
     if (team < 2) {
       this.players.push(m);
       this.place(m, this.players.filter(p => p.team === team && !p.bot).length - 1);
@@ -126,6 +176,7 @@ class Room {
     const m = this.members.get(sid);
     if (!m) return;
     this.members.delete(sid);
+    if (this.owner === m) this.owner = this.members.values().next().value || null;   // siradaki devralir
     const i = this.players.indexOf(m);
     if (i >= 0) this.players.splice(i, 1);
     if (this.lastTouch === m) this.lastTouch = null;
@@ -154,25 +205,26 @@ class Room {
     const list = [];
     if (this.keeper) list.push([this.keeper.id, '', this.keeper.team, KEEPER]);
     for (const m of this.members.values()) list.push([m.id, m.name, m.team, m.characterId]);
-    io.to(this.ch).emit('r', list);
+    io.to(this.ch).emit('r', list, [this.size, this.minutes, this.goals, this.owner ? this.owner.id : 0]);
   }
 
   event(...args) { this.queue.push([this.tick, ...args]); }
 
   place(p, slot) {
-    const s = p.bot ? [48, H / 2] : SLOTS[slot % SLOTS.length];
-    let x = s[0];
+    const { W, H } = this.f, s = SLOTS[slot % SLOTS.length];
+    let x = p.bot ? 48 : s[0] * W;
     // Santrayi kullanan takimin ilk oyuncusu topun hemen yaninda baslar
     if (slot === 0 && !p.bot && this.kickTeam === p.team && this.phase !== WARM) x = W / 2 - 60;
     p.x = p.team === 0 ? x : W - x;
-    p.y = s[1];
+    p.y = p.bot ? H / 2 : s[1] * H;
     p.vx = p.vy = 0;
     p.a = p.team === 0 ? 0 : Math.PI;
-    p.charge = p.kickBuf = p.noDribble = p.holdT = p.passT = 0;
+    p.charge = p.kickBuf = p.noDribble = p.holdT = p.passT = p.tackleT = p.tackleCd = p.stun = p.robT = 0;
     p.passTo = null;
   }
 
   resetBall() {
+    const { W, H } = this.f;
     const b = this.ball;
     b.x = W / 2; b.y = H / 2; b.z = b.vx = b.vy = b.vz = 0;
     this.lastTouch = null;
@@ -186,7 +238,7 @@ class Room {
 
   startMatch() {
     this.score = [0, 0];
-    this.clock = MATCH_TIME;
+    this.clock = this.minutes * 60;
     this.kickTeam = Math.random() < 0.5 ? 0 : 1;
     this.phase = COUNT;
     this.timer = COUNTDOWN;
@@ -216,14 +268,7 @@ class Room {
     for (const p of this.players) if (!p.bot) p.team === 0 ? red++ : blue++;   // bot mac baslatmaz
     const live = red > 0 && blue > 0;
 
-    if (this.phase === WARM && live) this.startMatch();
-    else if (this.phase !== WARM && !live && !this.warmGoal) {
-      // Bir takim bosaldi: serbest antrenmana don
-      this.phase = WARM;
-      this.score = [0, 0];
-      this.clock = MATCH_TIME;
-      this.resetBall();
-    }
+    if (this.phase !== WARM && !live && !this.warmGoal) this.toWarm();   // bir takim bosaldi
 
     switch (this.phase) {
       case COUNT:
@@ -238,12 +283,12 @@ class Room {
       case GOAL:
         if ((this.timer -= DT) <= 0) {
           if (this.warmGoal) { this.warmGoal = false; this.phase = WARM; this.resetBall(); }
-          else if (this.score[0] >= GOAL_LIMIT || this.score[1] >= GOAL_LIMIT) this.endMatch();
+          else if (this.goals && Math.max(...this.score) >= this.goals) this.endMatch();
           else this.kickoff();
         }
         break;
       case END:
-        if ((this.timer -= DT) <= 0) this.startMatch();
+        if ((this.timer -= DT) <= 0) this.toWarm();   // oda menusune don
         break;
     }
 
@@ -259,6 +304,7 @@ class Room {
   /* -------------------------------------------------------- Bot kaleci
    * Adim basina birkac vektor islemi. Normal oyuncu gibi girdi uretir. */
   keeperThink(k) {
+    const { W, H, GY1, GY2 } = this.f;
     const b = this.ball, left = k.team === 0, s = left ? 1 : -1, gx = left ? 0 : W;
     k.ix = k.iy = 0; k.sprint = false;
     if (k.passT > 0 && (k.passT -= DT) <= 0) k.passTo = null;
@@ -289,7 +335,7 @@ class Room {
       // Kale onunde dur, topun Y'sini izle; top kaleye geliyorsa varacagi Y'ye git
       const line = 34 + clamp(depth * 0.07, 0, 46);
       tx = gx + s * line;
-      ty = H / 2 + (b.y - H / 2) * clamp(1 - depth / 1900, 0.35, 0.8);
+      ty = H / 2 + (b.y - H / 2) * clamp(1 - depth / (W * 1.36), 0.35, 0.8);
       const vx = -b.vx * s;
       if (vx > 260 && depth > line) {
         ty = b.y + b.vy * Math.min(1.2, (depth - line) / vx);
@@ -302,6 +348,7 @@ class Room {
   }
 
   keeperPass(k, to) {
+    const { W, H } = this.f;
     const b = this.ball, s = k.team === 0 ? 1 : -1;
     k.holdT = k.passT = 0; k.passTo = null;
     if (!to) {                                       // sure doldu: rakipten en uzak arkadas
@@ -313,7 +360,7 @@ class Room {
         if (free > best) { best = free; to = p; }
       }
     }
-    let tx = W / 2, ty = k.y < H / 2 ? 200 : 600, sp = 760;   // arkadas yoksa uzaklastir
+    let tx = W / 2, ty = k.y < H / 2 ? H * 0.25 : H * 0.75, sp = 760;   // arkadas yoksa uzaklastir
     if (to) {
       const d0 = Math.hypot(to.x - k.x, to.y - k.y);
       sp = clamp(260 + d0 * 0.95, 380, 980);
@@ -344,7 +391,7 @@ class Room {
 
   /* ------------------------------------------------------------- Fizik */
   physics(dt) {
-    const ps = this.players, b = this.ball;
+    const ps = this.players, b = this.ball, { H } = this.f;
     const inNet = this.phase === GOAL;             // golden sonra top agda kalir
     const frozen = this.phase === COUNT || this.phase === END;
 
@@ -360,8 +407,10 @@ class Room {
         if (d2 < 1e-4) { dx = 1; dy = 0; d2 = 1; }
         const d = Math.sqrt(d2), nx = dx / d, ny = dy / d;
         const push = (2 * PR - d) / 2;
-        a.x -= nx * push; a.y -= ny * push;
-        c.x += nx * push; c.y += ny * push;
+        // Topu tutan kaleci itilemez
+        const wa = a.holdT > 0 ? 0 : c.holdT > 0 ? 2 : 1, wc = 2 - wa;
+        a.x -= nx * push * wa; a.y -= ny * push * wa;
+        c.x += nx * push * wc; c.y += ny * push * wc;
         const rel = (c.vx - a.vx) * nx + (c.vy - a.vy) * ny;
         if (rel < 0) {
           const k = rel * 0.65;
@@ -387,11 +436,11 @@ class Room {
     if (!frozen && !inNet && b.z < 14) {
       let best = null, d1 = 1e9, d2 = 1e9;
       for (const p of ps) {
-        if (p.bot) continue;                         // kaleci surmez, tutar
+        if (p.bot || p.noDribble > 0 || p.stun > 0) continue;   // kaleci surmez, tutar
         const d = Math.hypot(b.x - p.x, b.y - p.y);
         if (d < d1) { d2 = d1; d1 = d; best = p; } else if (d < d2) d2 = d;
       }
-      if (best && d1 < DRIBBLE_REACH && d2 - d1 > 7 && best.noDribble <= 0) {
+      if (best && d1 < DRIBBLE_REACH && d2 - d1 > 7) {
         const rv = Math.hypot(b.vx - best.vx, b.vy - best.vy);
         if (rv < 430) {
           const lead = PR + BR + (best.sprinting ? 9 : 3);
@@ -405,6 +454,7 @@ class Room {
       }
     }
 
+    if (!inNet && !frozen) for (const p of ps) if (p.tackleT > 0) this.trySteal(p);
     if (!inNet) for (const p of ps) this.playerBall(p, dt, frozen);
     this.moveBall(dt);
   }
@@ -416,7 +466,10 @@ class Room {
     const moving = mag > 0.12;
 
     // Dayaniklilik
-    p.sprinting = p.sprint && moving && !p.tired && !frozen;
+    if (p.tackleCd > 0) p.tackleCd -= dt;
+    if (p.stun > 0) p.stun -= dt;
+    if (p.robT > 0) p.robT -= dt;
+    p.sprinting = p.stun <= 0 && p.sprint && moving && !p.tired && !frozen;
     if (p.sprinting) {
       p.stamina -= 28 * dt;
       if (p.stamina <= 0) { p.stamina = 0; p.tired = true; }
@@ -425,14 +478,20 @@ class Room {
       if (p.stamina > 22) p.tired = false;
     }
 
-    const top = (p.sprinting ? SPRINT : WALK) * (p.holding ? 0.85 : 1);
+    const top = (p.sprinting ? SPRINT : WALK) * (p.holding ? 0.85 : 1) * (p.stun > 0 ? 0.4 : 1);
     const k = Math.min(1, ACCEL * dt);
     p.vx += ((moving ? ix * top : 0) - p.vx) * k;
     p.vy += ((moving ? iy * top : 0) - p.vy) * k;
+    if (p.tackleT > 0) {                             // kapma hamlesi: kisa atilma
+      p.vx = p.tx * TACKLE_SPEED; p.vy = p.ty * TACKLE_SPEED;
+      p.a = Math.atan2(p.ty, p.tx);
+      if (frozen) p.tackleT = 0;
+      else if ((p.tackleT -= dt) <= 0) p.stun = 0.4;   // iskaladi: kisa sure yavaslar
+    }
     p.x += p.vx * dt;
     p.y += p.vy * dt;
 
-    if (moving) {
+    if (moving && p.tackleT <= 0) {
       let d = Math.atan2(iy, ix) - p.a;
       d = Math.atan2(Math.sin(d), Math.cos(d));
       p.a += clamp(d, -TURN * dt, TURN * dt);
@@ -446,9 +505,56 @@ class Room {
     if (p.noDribble > 0) p.noDribble -= dt;
   }
 
+  // Kapma tusu: top yakindaysa ona, degilse baktigi yone atilir
+  tackle(p) {
+    if (p.tackleCd > 0 || p.tackleT > 0 || p.stun > 0 || p.stamina < 8) return;
+    if (this.phase !== PLAY && this.phase !== WARM && this.phase !== KICKOFF) return;
+    const b = this.ball, dx = b.x - p.x, dy = b.y - p.y, d = Math.hypot(dx, dy);
+    if (d < PR + BR + 14 && this.lastTouch === p) return;   // top zaten sende
+    if (d > 1 && d < 170) { p.tx = dx / d; p.ty = dy / d; }
+    else { p.tx = Math.cos(p.a); p.ty = Math.sin(p.a); }
+    p.tackleT = TACKLE_TIME; p.tackleCd = TACKLE_CD;
+    p.stamina -= 8;
+    p.holding = false; p.kickBuf = 0;
+  }
+
+  // Atilma sirasinda topa degerse rakipten alir
+  trySteal(p) {
+    const b = this.ball;
+    if (b.z > HEAD_H || Math.hypot(b.x - p.x, b.y - p.y) > TACKLE_REACH) return;
+    let victim = null, mate = false;
+    for (const e of this.players) {
+      if (e === p) continue;
+      if (e.team === p.team) { if (Math.hypot(b.x - e.x, b.y - e.y) < DRIBBLE_REACH) mate = true; continue; }
+      if (e.bot) continue;
+      if (Math.hypot(b.x - e.x, b.y - e.y) < DRIBBLE_REACH + 6) {
+        victim = e; e.noDribble = 0.7; e.robT = 0.45; e.stun = 0.35; e.holding = false; e.kickBuf = 0; e.charge = 0;
+      }
+    }
+    if (mate && !victim) return;                      // takim arkadasindan top alinmaz
+    // Top kapanin onune gecer; rakip tam karsidaysa topla yana doner
+    if (victim) {
+      const ex = victim.x - p.x, ey = victim.y - p.y, ed = Math.hypot(ex, ey) || 1;
+      if ((ex * p.tx + ey * p.ty) / ed > 0.5) {
+        const cr = p.ix * -p.ty + p.iy * p.tx, sg = cr >= 0 ? 1 : -1;   // cubugun gosterdigi yan
+        const ox = p.tx; p.tx = -p.ty * sg; p.ty = ox * sg;
+        p.a = Math.atan2(p.ty, p.tx);
+      }
+    }
+    b.x = p.x + p.tx * (PR + BR + 2); b.y = clamp(p.y + p.ty * (PR + BR + 2), BR, this.f.H - BR);
+    if (b.y <= this.f.GY1 || b.y >= this.f.GY2) b.x = clamp(b.x, BR, this.f.W - BR);
+    b.z = b.vz = 0;
+    b.vx = p.tx * 260; b.vy = p.ty * 260;
+    p.vx = p.tx * 220; p.vy = p.ty * 220;
+    p.tackleT = 0; p.noDribble = 0;
+    this.lastTouch = p;
+    if (victim) this.event(EV_STEAL, Math.round(b.x), Math.round(b.y), p.id, victim.id);
+  }
+
   boundPlayer(p) {
+    const { W, H, GY1, GY2 } = this.f;
     p.x = clamp(p.x, -OUT, W + OUT);
-    if (p.bot) p.x = p.team === 0 ? clamp(p.x, PR, W / 2 - PR) : clamp(p.x, W / 2 + PR, W - PR);   // yari sahayi gecmez
+    if (p.bot) p.x = p.team === 0 ? clamp(p.x, PR, KEEPER_ZONE + 40) : clamp(p.x, W - KEEPER_ZONE - 40, W - PR);   // yari sahaya hic yaklasmaz
     p.y = clamp(p.y, -OUT, H + OUT);
 
     // Kale direkleri
@@ -483,7 +589,7 @@ class Room {
 
   playerBall(p, dt, frozen) {
     const b = this.ball;
-    if (b.z > (p.bot ? KEEPER_REACH : HEAD_H)) return;
+    if (p.robT > 0 || b.z > (p.bot ? KEEPER_REACH : HEAD_H)) return;   // topu yeni kaptirana carpmaz
     let dx = b.x - p.x, dy = b.y - p.y;
     let d = Math.hypot(dx, dy);
 
@@ -523,7 +629,7 @@ class Room {
   }
 
   moveBall(dt) {
-    const b = this.ball;
+    const b = this.ball, { W, H, GY1, GY2 } = this.f;
     b.x += b.vx * dt;
     b.y += b.vy * dt;
     if (b.z > 0 || b.vz > 0) {
@@ -609,7 +715,8 @@ class Room {
     const b = this.ball, ps = [];
     for (const p of this.players) {
       const st = (Math.hypot(p.vx, p.vy) > 18 ? 1 : 0) | (p.sprinting ? 2 : 0) |
-                 (p.kickAnim > 0 ? 4 : 0) | (p.holding ? 8 : 0);
+                 (p.kickAnim > 0 ? 4 : 0) | (p.holding ? 8 : 0) |
+                 (p.tackleT > 0 ? 16 : 0) | (p.stun > 0 ? 32 : 0);
       ps.push([p.id, Math.round(p.x), Math.round(p.y), Math.round(p.a * 100), st, Math.round(p.stamina)]);
     }
     return [this.tick, this.phase, Math.ceil(this.clock), Math.max(0, Math.ceil(this.timer)),
@@ -672,7 +779,7 @@ io.on('connection', socket => {
     const team = data[1] === 0 || data[1] === 1 ? data[1] : 2;
     const code = cleanRoom(data[2]);
     leave(socket);
-    let room = rooms.get(code);
+    let room = rooms.get(code), wasOwner = false;
     if (!room) {
       if (rooms.size >= MAX_ROOMS) return ack({ err: 'Sunucu dolu, biraz sonra tekrar dene.' });
       room = new Room(code);
@@ -685,6 +792,7 @@ io.on('connection', socket => {
       if (m.key !== key) continue;
       const old = io.sockets.sockets.get(m.sid);
       if (old) { old.leave(room.ch); old.data.room = old.data.me = null; }
+      wasOwner = room.owner === m;
       room.remove(m.sid);
       break;
     }
@@ -694,12 +802,13 @@ io.on('connection', socket => {
     socket.join(room.ch);
     const me = room.add(socket, cleanName(data[0]), team, cleanChar(data[3]));
     me.key = key;
+    if (wasOwner) { room.owner = me; room.roster(); }
     socket.data.room = room;
     socket.data.me = me;
     ack({ id: me.id, team, room: code, ch: me.characterId });
   });
 
-  // Girdi: [aci*100, siddet 0-100, tuslar]  tuslar: 1 = sut, 2 = sprint
+  // Girdi: [aci*100, siddet 0-100, tuslar]  tuslar: 1 = sut, 2 = sprint, 4 = kap
   socket.on('i', d => {
     const p = socket.data.me;
     if (!p || p.team > 1 || !Array.isArray(d)) return;
@@ -711,6 +820,9 @@ io.on('connection', socket => {
     p.ix = Math.cos(a) * m;
     p.iy = Math.sin(a) * m;
     p.sprint = (btn & 2) !== 0;
+    const tk = (btn & 4) !== 0;
+    if (tk && !p.tackling) socket.data.room.tackle(p);
+    p.tackling = tk;
     const hold = (btn & 1) !== 0;
     if (hold && !p.holding) {
       p.charge = 0;
@@ -723,6 +835,20 @@ io.on('connection', socket => {
     }
     p.holding = hold;
   });
+
+  // Oda menusu: takim degistir (herkes), ayar / baslat / bitir (yalnizca oda sahibi)
+  const own = () => { const r = socket.data.room; return r && r.owner === socket.data.me ? r : null; };
+  const int = (v, a, b) => Number.isInteger(v) && v >= a && v <= b;
+  socket.on('t', (team, ack) => {
+    const r = socket.data.room;
+    if (r && int(team, 0, 2) && typeof ack === 'function') ack(r.switchTeam(socket.data.me, team));
+  });
+  socket.on('c', d => {
+    const r = own();
+    if (r && r.idle && Array.isArray(d) && int(d[0], 0, 2) && int(d[1], 1, MAX_MINUTES) && int(d[2], 0, MAX_GOALS)) r.configure(d[0], d[1], d[2]);
+  });
+  socket.on('g', () => { const r = own(); if (r && r.idle && r.live) r.startMatch(); });
+  socket.on('x', () => { const r = own(); if (r && !r.idle) r.toWarm(); });
 
   socket.on('l', () => leave(socket));
   socket.on('disconnect', () => leave(socket));

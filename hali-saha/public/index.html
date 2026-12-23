@@ -25,7 +25,7 @@
   </div>
   <div id="note"></div>
   <div id="tl">
-    <button id="bMenu" class="mini" aria-label="Menüye dön">☰</button>
+    <button id="bMenu" class="mini" aria-label="Oda menüsü">☰</button>
     <button id="bShare" class="mini" aria-label="Oda bağlantısını paylaş">🔗</button>
   </div>
   <div id="tr">
@@ -36,6 +36,7 @@
     <div id="zone"></div>
     <div id="stick"><i id="knob"></i></div>
     <button id="bSprint" class="act"><b>⚡</b><span>HIZLAN</span></button>
+    <button id="bTackle" class="act"><b>🦶</b><span>KAP</span></button>
     <button id="bKick" class="act"><b>⚽</b><span>ŞUT</span></button>
   </div>
 </div>
@@ -44,17 +45,55 @@
 <div id="toast" role="status"></div>
 <div id="rotate"><div class="phone"></div><p>Telefonunu yan çevir</p></div>
 
+<!-- Oda menusu -->
+<section id="lobby" aria-label="Oda menüsü">
+  <div id="lCard">
+    <header>
+      <h2 id="lRoom">Oda</h2>
+      <div class="tabs" role="tablist">
+        <button class="tab" role="tab" aria-selected="true">Takımlar</button>
+        <button class="tab" role="tab" aria-selected="false">Maç Ayarları</button>
+      </div>
+      <button id="lLeave" class="ghost">Odadan Çık</button>
+    </header>
+    <div id="pTeams" class="sides">
+      <div class="side red"><h3>Kırmızı <small id="n0"></small></h3><ul id="l0"></ul><button id="t0"></button></div>
+      <div class="side blue"><h3>Mavi <small id="n1"></small></h3><ul id="l1"></ul><button id="t1"></button></div>
+      <div class="side spec"><h3>İzleyici <small id="n2"></small></h3><ul id="l2"></ul><button id="t2"></button></div>
+    </div>
+    <div id="pSet" class="sets" hidden>
+      <div class="set">
+        <span class="lbl">Saha boyutu</span>
+        <div class="sizes" role="radiogroup" aria-label="Saha boyutu">
+          <button class="size" role="radio"><i style="width:30px;height:18px"></i><b>Küçük</b><small>1v1, 2v2</small></button>
+          <button class="size" role="radio"><i style="width:42px;height:24px"></i><b>Orta</b><small>3v3</small></button>
+          <button class="size" role="radio"><i style="width:54px;height:30px"></i><b>Büyük</b><small>4v4, 5v5</small></button>
+        </div>
+      </div>
+      <div class="set steps">
+        <div><span class="lbl">Maç süresi</span><div class="step"><button id="minDn" aria-label="Süreyi azalt">−</button><output id="vMin"></output><button id="minUp" aria-label="Süreyi artır">+</button></div></div>
+        <div><span class="lbl">Kaç golde biter</span><div class="step"><button id="goalDn" aria-label="Golü azalt">−</button><output id="vGoal"></output><button id="goalUp" aria-label="Golü artır">+</button></div></div>
+      </div>
+    </div>
+    <footer>
+      <p id="lInfo"></p>
+      <button id="lClose" class="ghost"></button>
+      <button id="lStart"></button>
+    </footer>
+  </div>
+</section>
+
 <!-- Giris ekrani -->
 <main id="menu">
   <form id="card" autocomplete="off">
     <header>
       <h1>Halı Saha</h1>
-      <p>3 dakika. 5 gol. Kaybeden çay ısmarlar.</p>
+      <p>Kaybeden çay ısmarlar.</p>
     </header>
     <div class="cols">
       <div class="col">
-        <label for="fName">Takma adın</label>
-        <input id="fName" maxlength="12" placeholder="İsteğe bağlı" spellcheck="false" enterkeyhint="done">
+        <label for="fName">Kullanıcı adın</label>
+        <input id="fName" maxlength="12" placeholder="Sahada bu yazar" spellcheck="false" enterkeyhint="done">
         <label for="fRoom">Oda kodu</label>
         <input id="fRoom" maxlength="8" placeholder="SAHA1" spellcheck="false" autocapitalize="characters" enterkeyhint="done">
       </div>
