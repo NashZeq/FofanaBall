@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Halı Saha">
+<meta name="theme-color" content="#2f8f46">
+<title>Halı Saha</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚽</text></svg>">
+<link rel="preload" as="image" href="kadro.webp">
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="in-menu">
+<canvas id="c"></canvas>
+
+<!-- Oyun arayuzu -->
+<div id="hud">
+  <div id="board">
+    <span class="sc red" id="scR">0</span>
+    <span id="clock">3:00</span>
+    <span class="sc blue" id="scB">0</span>
+  </div>
+  <div id="note"></div>
+  <div id="tl">
+    <button id="bMenu" class="mini" aria-label="Menüye dön">☰</button>
+    <button id="bShare" class="mini" aria-label="Oda bağlantısını paylaş">🔗</button>
+  </div>
+  <div id="tr">
+    <span id="ping"></span>
+    <button id="bMute" class="mini" aria-label="Sesi aç veya kapat">🔊</button>
+  </div>
+  <div id="pad">
+    <div id="zone"></div>
+    <div id="stick"><i id="knob"></i></div>
+    <button id="bSprint" class="act"><b>⚡</b><span>HIZLAN</span></button>
+    <button id="bKick" class="act"><b>⚽</b><span>ŞUT</span></button>
+  </div>
+</div>
+
+<div id="big" aria-live="polite"><strong id="bigT"></strong><em id="bigS"></em></div>
+<div id="toast" role="status"></div>
+<div id="rotate"><div class="phone"></div><p>Telefonunu yan çevir</p></div>
+
+<!-- Giris ekrani -->
+<main id="menu">
+  <form id="card" autocomplete="off">
+    <header>
+      <h1>Halı Saha</h1>
+      <p>3 dakika. 5 gol. Kaybeden çay ısmarlar.</p>
+    </header>
+    <div class="cols">
+      <div class="col">
+        <label for="fName">Takma adın</label>
+        <input id="fName" maxlength="12" placeholder="İsteğe bağlı" spellcheck="false" enterkeyhint="done">
+        <label for="fRoom">Oda kodu</label>
+        <input id="fRoom" maxlength="8" placeholder="SAHA1" spellcheck="false" autocapitalize="characters" enterkeyhint="done">
+      </div>
+      <div class="col picker" role="group" aria-label="Karakter seçimi">
+        <div class="stage">
+          <button type="button" id="cPrev" class="arrow" aria-label="Önceki karakter">&lt;</button>
+          <canvas id="pv" aria-hidden="true"></canvas>
+          <button type="button" id="cNext" class="arrow" aria-label="Sonraki karakter">&gt;</button>
+        </div>
+        <strong id="cName" aria-live="polite"></strong>
+        <small id="cTaken" aria-live="polite"></small>
+      </div>
+      <div class="col">
+        <span class="lbl" id="lblTeam">Takımın</span>
+        <div id="teams" role="radiogroup" aria-labelledby="lblTeam">
+          <button type="button" role="radio" data-t="0" class="team red"><b>Kırmızı</b><small>0/5</small></button>
+          <button type="button" role="radio" data-t="1" class="team blue"><b>Mavi</b><small>0/5</small></button>
+          <button type="button" role="radio" data-t="2" class="team spec"><b>İzleyici</b><small>0</small></button>
+        </div>
+        <button id="go" type="submit">Oyuna Gir</button>
+      </div>
+    </div>
+    <p id="err" role="alert"></p>
+  </form>
+</main>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="game.js"></script>
+</body>
+</html>
