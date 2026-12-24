@@ -12,14 +12,15 @@ window.createRender3D = function (api) {
   const canvas = document.createElement('canvas');
   canvas.id = 'c3';
   let gl;
+  const isPC = matchMedia('(pointer: fine)').matches;  // bilgisayarda daha yuksek kalite
   try {
-    gl = new T3.WebGLRenderer({ canvas, antialias: false, alpha: false, powerPreference: 'high-performance' });
+    gl = new T3.WebGLRenderer({ canvas, antialias: isPC, alpha: false, powerPreference: 'high-performance' });
   } catch (_) { return null; }                       // WebGL yok
   document.getElementById('c').after(canvas);
 
   const { CW, CH, AX, AY, U, GH, GD, TOPD, BR } = api;
   const TAU = Math.PI * 2;
-  let ratio = 1.5, W = 0, H = 0, lost = false, frameNo = 0;
+  let ratio = isPC ? 2 : 1.5, W = 0, H = 0, lost = false, frameNo = 0;
 
   gl.setClearColor('#1c3450');
   gl.shadowMap.enabled = false;
@@ -60,13 +61,13 @@ window.createRender3D = function (api) {
   const blob = r => { const m = new T3.Mesh(flat, blobM); m.scale.set(r, 1, r); m.renderOrder = 2; return m; };
 
   /* ------------------------------------------------- Saha (boyuta gore kurulur) */
-  let field = null, led = null, ledC = null, ledG = null, crowd = null, nets = [];
+  let field = null, led = null, ledC = null, ledG = null, crowd = null, nets = [], flags = [];
   const M = 150;                                     // cizgi disi cim payi
 
   function buildField() {
     if (field) { scene.remove(field); free(field); }
     W = api.W; H = api.H;
-    field = new T3.Group(); nets = [];
+    field = new T3.Group(); nets = []; flags = [];
     const fx = x => x - W / 2, fz = y => y - H / 2;
 
     // Cim: tek duzlem, seritler ve cizgiler dokuda
@@ -82,6 +83,7 @@ window.createRender3D = function (api) {
       for (let i = 0; i < 700; i++) { const x = -M + rs() * (W + 2 * M), y = -M + rs() * (H + 2 * M); g.moveTo(x, y); g.lineTo(x + 2, y - 7); }
       g.stroke();
     }
+    api.drawLight(g, -M, -M, W + 2 * M, H + 2 * M);
     api.drawLines(g);
     const gt = tex(c, true); gt.anisotropy = Math.min(4, gl.capabilities.getMaxAnisotropy());
     const grass = new T3.Mesh(new T3.PlaneGeometry(W + 2 * M, H + 2 * M), new T3.MeshLambertMaterial({ map: gt, depthWrite: false }));
@@ -124,6 +126,16 @@ window.createRender3D = function (api) {
     for (const s of [-1, 1]) {
       const b = new T3.Mesh(new T3.BoxGeometry(12, 30, H + 150), new T3.MeshLambertMaterial({ color: '#35587a' }));
       b.position.set(s * (W / 2 + M), 15, 0); field.add(b);
+    }
+
+    // Kose bayraklari
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+      const pole = new T3.Mesh(new T3.CylinderGeometry(1.5, 1.5, 48, 6), new T3.MeshLambertMaterial({ color: '#fff6dd', emissive: '#443f33' }));
+      pole.position.set(sx * W / 2, 24, sz * H / 2);
+      const geo = new T3.PlaneGeometry(26, 17, 5, 1); geo.translate(-sx * 13, 0, 0);
+      const fl = new T3.Mesh(geo, new T3.MeshBasicMaterial({ color: '#ffc632', side: T3.DoubleSide }));
+      fl.position.set(sx * W / 2, 39, sz * H / 2);
+      field.add(pole, fl); flags.push({ geo, base: Float32Array.from(geo.attributes.position.array), p: sx + sz * 2 });
     }
 
     // Kaleler
@@ -170,17 +182,23 @@ window.createRender3D = function (api) {
 
   function waveNets() {
     nets.forEach((n, i) => {
-      const w = api.net[i], on = w.amp > 0.3;
+      const on = api.net[i].on;
       if (!on && !n.live) return;
       n.live = on;                                   // durunca bir kez daha duz hale yaz
       const a = n.geo.attributes.position.array;
       n.pts.forEach((q, k) => {
-        let o = q[0];
-        if (on && o > 4) { const d = Math.abs(q[1] - w.y); o += w.amp * Math.exp(-d / 85) * Math.cos(w.t * 15 - d * 0.05) * (q[2] > 4 ? 1 : 0.3); }
-        a[k * 3] = n.gx + n.s * o; a[k * 3 + 1] = q[2]; a[k * 3 + 2] = q[1] - H / 2;
+        a[k * 3] = n.gx + n.s * (q[0] + api.netAt(i, q)); a[k * 3 + 1] = q[2]; a[k * 3 + 2] = q[1] - H / 2;
       });
       n.geo.attributes.position.needsUpdate = true;
     });
+  }
+  // Kose bayraklari: 5 noktali serit ruzgarda dalgalanir
+  function waveFlags(now) {
+    for (const f of flags) {
+      const a = f.geo.attributes.position;
+      for (let i = 0; i < a.count; i++) { const x = f.base[i * 3], u = Math.abs(x) / 26; a.array[i * 3 + 2] = Math.sin(now / 170 + u * 3.2 + f.p) * 5 * u; a.array[i * 3 + 1] = f.base[i * 3 + 1] * (1 - u * 0.75) - u * 3; }
+      a.needsUpdate = true;
+    }
   }
 
   /* ----------------------------------------------------------------- Top */
@@ -240,6 +258,7 @@ window.createRender3D = function (api) {
     cell(8, { run: 0, phase: 0 }, 0);
     cell(9, { run: 0.2, phase: 0 }, 0.5);
     cell(10, { run: 0.2, phase: 0 }, 1);
+    cell(11, { run: 0, phase: 0 }, -0.6);            // sut gerilmesi
     const a = { t: tex(c, true), n: 0 };
     atlases.set(key, a);
     return a;
@@ -267,7 +286,7 @@ window.createRender3D = function (api) {
     players.delete(id);
   }
   function getPlayer(p) {
-    const me = p.id === api.myId, name = p.id === api.fireId ? p.r.name + ' 🔥' : p.r.name, key = p.r.char + '|' + p.r.team + '|' + name + '|' + me;
+    const me = p.id === api.myId, name = api.tag(p), key = p.r.char + '|' + p.r.team + '|' + name + '|' + me;
     let o = players.get(p.id);
     if (o && o.key === key) return o;
     if (o) dropPlayer(p.id);
@@ -318,14 +337,14 @@ window.createRender3D = function (api) {
       o.seen = true;
       const v = p.v, run = v.run, kick = v.kick > 0 ? Math.sin((1 - v.kick / 0.24) * Math.PI) : 0, act = Math.max(kick, v.slide);
       const x = p.x - W / 2, z = p.y - H / 2, hop = Math.abs(Math.sin(v.phase)) * run;
-      const f = act > 0.66 ? 10 : act > 0.25 ? 9 : run > 0.25 ? ((v.phase / TAU * 8 + 0.5 | 0) % 8 + 8) % 8 : 8;
+      const f = act > 0.66 ? 10 : act > 0.25 ? 9 : v.wind > 0.35 && run < 0.4 ? 11 : run > 0.25 ? ((v.phase / TAU * 8 + 0.5 | 0) % 8 + 8) % 8 : 8;
       setFrame(o.map, o.spr, f, v.dir * v.turn);     // saga normal, sola aynali; rulette doner
       if (v.ghosts.length || o.gh.length) drawGhosts(o, v);
       const br = (1 - run) * Math.sin(v.idle * 1.3) * 0.014;
-      o.spr.scale.set(SW * Math.abs(v.turn) * (1 - hop * 0.03), SH * (1 + br + hop * 0.04 - (run - hop) * 0.03), 1);
-      o.spr.position.set(x, 1 + hop * 5, z);
-      o.spr.material.rotation = -v.dir * (Math.sin(v.phase) * 0.045 * run + (v.sprint ? 0.1 : 0.035) * run - kick * 0.14 - v.slide * 0.5 + v.lean * 0.32) + (v.stun ? Math.sin(v.idle * 9) * 0.09 : 0);
-      o.sh.position.set(x, 0.6, z); o.sh.scale.set(25 - hop * 4, 1, 17 - hop * 3);
+      o.spr.scale.set(SW * Math.abs(v.turn) * (1 - hop * 0.045 + (run - hop) * 0.035), SH * (1 + br + hop * 0.06 - (run - hop) * 0.05), 1);
+      o.spr.position.set(x, 1 + hop * 6 + v.slide * 9, z);
+      o.spr.material.rotation = -v.dir * (Math.sin(v.phase) * 0.045 * run + (v.sprint ? 0.1 : 0.035) * run - kick * 0.14 - v.slide * 1.2 - v.wind * 0.11 + v.lean * 0.32) + (v.stun && v.slide < 0.3 ? Math.sin(v.idle * 9) * 0.09 : 0);
+      o.sh.position.set(x - v.dir * v.slide * 16, 0.6, z); o.sh.scale.set(25 - hop * 4 + v.slide * 14, 1, 17 - hop * 3);
       o.nm.position.set(x, 0, z + 14); o.nm.visible = api.inGame;
     }
     for (const [id, o] of players) if (!o.seen) dropPlayer(id);
@@ -454,8 +473,52 @@ window.createRender3D = function (api) {
       s.visible = !!q;
       if (!q) return;
       const f = 1 - (i + 1) / 13, d = BR * 2 * f;
-      s.position.set(q[2] - W / 2, q[4] + BR, q[3] - H / 2); s.scale.set(d, d, 1); s.material.opacity = 0.42 * f * k;
+      s.position.set(q[2] - W / 2, q[4] + BR, q[3] - H / 2); s.scale.set(d, d, 1); s.material.opacity = 0.42 * f * k; s.material.color.set(api.trailHot ? '#ffcf6b' : '#ffffff');
     });
+  }
+
+  /* ------------------------- Zemin isaretleri: bariyer, kayma izi, bulut, kart */
+  const wall = new T3.Group();
+  const wc = cnv(64, 4);
+  { const g = wc.getContext('2d'), q = g.createLinearGradient(0, 0, 64, 0); q.addColorStop(0, 'rgba(255,255,255,.95)'); q.addColorStop(0.07, 'rgba(255,255,255,.5)'); q.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = q; g.fillRect(0, 0, 64, 4); }
+  const wallT = tex(wc), mkWall = () => new T3.MeshBasicMaterial({ map: wallT, color: '#8feaff', transparent: true, depthWrite: false, side: T3.DoubleSide });
+  const wFloor = new T3.Mesh(new T3.PlaneGeometry(1, 1), mkWall()), wUp = new T3.Mesh(new T3.PlaneGeometry(1, 1), mkWall());
+  wFloor.rotation.x = -Math.PI / 2;
+  wUp.geometry.applyMatrix4(new T3.Matrix4().makeBasis(new T3.Vector3(0, 1, 0), new T3.Vector3(0, 0, 1), new T3.Vector3(1, 0, 0)));   // dik perde: parlak kenar yerde
+  wFloor.renderOrder = 2; wUp.renderOrder = 7;
+  wall.add(wFloor, wUp); wall.visible = false; scene.add(wall);
+
+  const skc = cnv(64, 32);
+  { const g = skc.getContext('2d'); g.fillStyle = 'rgba(92,74,38,.8)'; g.fillRect(2, 4, 60, 9); g.fillRect(2, 19, 60, 7); g.fillStyle = 'rgba(24,84,40,.7)'; g.fillRect(2, 14, 60, 3); }
+  const skT = tex(skc), skidM = Array.from({ length: 8 }, () => { const m = new T3.Mesh(flat, new T3.MeshBasicMaterial({ map: skT, transparent: true, depthWrite: false })); m.renderOrder = 1; m.visible = false; scene.add(m); return m; });
+  const clouds = [0, 1].map(() => { const m = new T3.Mesh(flat, new T3.MeshBasicMaterial({ map: blobT, color: '#08281e', transparent: true, opacity: 0.13, depthWrite: false })); m.renderOrder = 1; scene.add(m); return m; });
+  const cardS = over(12); cardS.visible = false;
+
+  function drawGround(now) {
+    const st = api.view.set;
+    wall.visible = !!st && st[1] >= 0;
+    if (wall.visible) {
+      const s = st[2], k = 0.75 + Math.sin(now / 180) * 0.25;
+      wall.position.set(st[1] - W / 2, 0, 0);
+      wFloor.scale.set(s * 64, H, 1); wFloor.position.set(s * 32, 1.4, 0); wFloor.material.opacity = 0.75 * k;
+      wUp.scale.set(1, 58, H); wUp.position.set(0, 29, 0); wUp.material.opacity = 0.5 * k;
+    }
+    skidM.forEach((m, i) => {
+      const q = api.skids[i], d = q ? Math.hypot(q.x1 - q.x0, q.y1 - q.y0) : 0;
+      m.visible = d > 6;
+      if (!m.visible) return;
+      m.position.set((q.x0 + q.x1) / 2 - W / 2, 0.4, (q.y0 + q.y1) / 2 - H / 2);
+      m.scale.set(d / 2 + 6, 1, 11); m.rotation.y = -Math.atan2(q.y1 - q.y0, q.x1 - q.x0);
+      m.material.opacity = 0.75 * Math.min(1, (api.SKID_LIFE - q.age) / 2);
+    });
+    clouds.forEach((m, i) => { m.visible = api.rich; if (!m.visible) return; const c = api.cloudPos(now, i); m.position.set(c.x - W / 2, 0.3, c.y - H / 2); m.scale.set(c.w / 2, 1, c.h / 2); });
+    const cp = api.ents.find(p => p.v && p.v.card > 0);
+    cardS.visible = !!cp;
+    if (cp) {
+      const u = Math.min(1, (1.8 - cp.v.card) * 5);
+      cardS.material.color.set(cp.v.blue ? '#2f78ee' : '#ffd21f'); cardS.material.rotation = -0.12;
+      cardS.position.set(cp.x - W / 2, SH + 34 + u * 10, cp.y - H / 2); cardS.scale.set(19 * Math.max(0.1, Math.abs(Math.cos((1 - u) * 6))), 27, 1);
+    }
   }
 
   /* --------------------------------------------------------------- Kamera */
@@ -495,7 +558,7 @@ window.createRender3D = function (api) {
     frameNo++;
     if (frameNo % 2) { api.paintBoard(ledG, ledC.width, ledC.height); led.material.map.needsUpdate = true; }   // 30 FPS yeter
     crowd.position.y = crowd.userData.y + (api.cheerT > 0 ? Math.abs(Math.sin(now / 95)) * 9 * Math.min(1, api.cheerT) : 0);
-    waveNets();
+    waveNets(); waveFlags(now);
 
     const v = api.view, m = api.ballMatrix();
     ball.position.set(v.bx - W / 2, v.bz + BR, v.by - H / 2);
@@ -507,7 +570,7 @@ window.createRender3D = function (api) {
     ballSh.position.set(ball.position.x, 0.7, ball.position.z); ballSh.scale.set(bs, 1, bs * 0.85);
 
     moveCamera(dt, me);
-    drawPlayers(); drawSelf(me, now); drawAim(me, now); drawEffects(); ballOnScreen();
+    drawPlayers(); drawSelf(me, now); drawAim(me, now); drawEffects(); drawGround(now); ballOnScreen();
     gl.render(scene, camera);
   }
 
@@ -523,7 +586,7 @@ window.createRender3D = function (api) {
     render, resize, pick,
     info: () => ({ calls: gl.info.render.calls, tri: gl.info.render.triangles, tex: gl.info.memory.textures, geo: gl.info.memory.geometries }),
     // Zorlanan telefonda cozunurluk dusur; daha dusemiyorsa false
-    lower() { if (ratio <= 1) return false; ratio = ratio > 1.25 ? 1.25 : 1; resize(innerWidth, innerHeight); return true; },
+    lower() { if (ratio <= 1) return false; ratio = ratio > 1.5 ? 1.5 : ratio > 1.25 ? 1.25 : 1; resize(innerWidth, innerHeight); return true; },
     dispose() {
       lost = true;
       for (const id of [...players.keys()]) dropPlayer(id);
