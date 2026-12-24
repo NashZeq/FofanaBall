@@ -25,6 +25,12 @@ button { font: inherit; color: inherit; border: 0; cursor: pointer; touch-action
 :focus-visible { outline: 3px solid var(--sun); outline-offset: 2px; }
 #c { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 
+#c3 { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.g3 #c { display: none; }
+#ptr { position: absolute; left: -12px; top: -13px; z-index: 1; width: 0; height: 0; border: 13px solid transparent; border-left: 24px solid var(--sun); border-right: 0; pointer-events: none; }
+#gfx { margin-left: auto; height: 36px; padding: 0 14px; border-radius: 11px; background: var(--ink); color: #fff; font-weight: 800; font-size: 14px; touch-action: manipulation; }
+#bGfx { width: 50px; font-size: 14px; font-weight: 900; }
+
 /* ------------------------------------------------------------- HUD */
 #hud { position: absolute; inset: 0; pointer-events: none; }
 .in-menu #hud { display: none; }
@@ -104,7 +110,30 @@ button { font: inherit; color: inherit; border: 0; cursor: pointer; touch-action
 #bTackle.on { transform: translateY(4px); box-shadow: 0 1px 0 #c9572b; }
 #bTackle.cd { animation: cd 1.1s linear; }
 @keyframes cd { 0%, 90% { opacity: .3; } }
-@media (max-height: 330px) { #bKick { width: 88px; height: 88px; } #bSprint { right: calc(122px + var(--sr)); width: 70px; height: 70px; } #bTackle { right: calc(34px + var(--sr)); bottom: calc(120px + var(--sb)); width: 66px; height: 66px; } }
+#bDash {
+  right: calc(128px + var(--sr)); bottom: calc(110px + var(--sb)); width: 74px; height: 74px;
+  background: #b9a2ff; box-shadow: 0 5px 0 #7f66cf; opacity: .8; overflow: hidden;
+}
+#bDash b { font-size: 24px; } #bDash span { font-size: 12px; }
+#bDash > * { position: relative; }
+#bDash::before { content: ""; position: absolute; inset: 0; background: rgba(23,50,74,.62); transform: scaleY(0); transform-origin: top; }
+#bDash.on { transform: translateY(4px); box-shadow: 0 1px 0 #7f66cf; }
+#bDash.cd::before { animation: refill 2.5s linear; }
+@keyframes refill { from { transform: scaleY(1); } to { transform: scaleY(0); } }
+.nosteal #bTackle { filter: grayscale(1); opacity: .4; }
+.locked .act { filter: grayscale(1); opacity: .4; }
+
+/* Bilgisayar: joystick gizli, tuslar kucuk bilgi seridi; tiklama sahaya gecer */
+.pc #zone, .pc #stick { display: none; }
+.pc:not(.in-menu):not(.lobby) { cursor: crosshair; }
+.pc #pad .act { pointer-events: none !important; width: 62px; height: 62px; bottom: calc(14px + var(--sb)); }
+.pc #pad .act b { font-size: 17px; } .pc #pad .act span { font-size: 10px; }
+.pc #pad .act::after { position: relative; font-size: 11px; font-weight: 700; opacity: .75; }
+.pc #bKick { right: 14px; } .pc #bKick::after { content: "Sol tık"; }
+.pc #bDash { right: 84px; } .pc #bDash::after { content: "Q"; }
+.pc #bTackle { right: 154px; } .pc #bTackle::after { content: "E"; }
+.pc #bSprint { right: 224px; } .pc #bSprint::after { content: "Shift"; }
+@media (max-height: 330px) { #bDash { right: calc(108px + var(--sr)); bottom: calc(92px + var(--sb)); width: 62px; height: 62px; } #bKick { width: 88px; height: 88px; } #bSprint { right: calc(122px + var(--sr)); width: 70px; height: 70px; } #bTackle { right: calc(34px + var(--sr)); bottom: calc(120px + var(--sb)); width: 66px; height: 66px; } }
 
 /* ------------------------------------------------------ Oda menusu */
 #lobby { display: none; position: absolute; inset: 0; z-index: 12; padding: calc(8px + var(--st)) calc(12px + var(--sr)) calc(8px + var(--sb)) calc(12px + var(--sl)); background: rgba(15,45,35,.55); overflow: auto; touch-action: pan-y; }
@@ -222,7 +251,6 @@ input::placeholder { color: #6c7f8e; font-weight: 500; }
 .arrow { flex: none; width: 46px; height: 60px; border-radius: 14px; background: var(--ink); color: #fff; font-size: 26px; font-weight: 900; line-height: 1; touch-action: manipulation; }
 .arrow:active { transform: scale(.93); }
 #cName { text-align: center; font-size: 24px; font-weight: 900; line-height: 1.1; white-space: nowrap; }
-#cTaken { min-height: 15px; text-align: center; font-size: 12px; font-weight: 700; line-height: 15px; color: var(--red-d); }
 @media (max-width: 720px) { .cols { grid-template-columns: 1fr 196px 1.15fr; gap: 12px; } #card { padding-inline: 14px; } .arrow { width: 40px; } .team b { font-size: 13px; } #teams { gap: 6px; } }
 @media (max-width: 520px) { .cols { grid-template-columns: 1fr; gap: 6px; } .picker { order: -1; } .arrow { width: 56px; } .team b { font-size: 15px; } }
 @media (max-width: 600px) and (orientation: landscape) { .team b { font-size: 12px; } }

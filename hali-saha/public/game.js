@@ -1,7 +1,8 @@
 'use strict';
 /* ============================================================================
  * HALI SAHA - istemci
- * Butun cizim, animasyon ve efektler burada (Canvas 2D, disaridan gorsel yok).
+ * Ag, girdi, animasyon durumu, efektler ve 2.5D cizim (Canvas 2D) burada.
+ * 3D gorunum ayri dosyada: render3d.js (ayni durumu okur, yalnizca cizer).
  * Bolumler: sabitler, ag, girdi, ses, sahne, cizim, efekt, dongu, arayuz
  * ========================================================================== */
 (() => {
@@ -58,6 +59,7 @@ socket.on('r', (list, c) => {
   for (const id of vis.keys()) if (!roster.has(id)) vis.delete(id);
   const self = roster.get(myId);
   if (inGame && self && self.team !== myTeam) { myTeam = self.team; lastSent = ''; vis.delete(myId); body.classList.toggle('spectating', myTeam === 2); }
+  body.classList.toggle('nosteal', !stealOn());
   renderLobby();
 });
 
@@ -105,8 +107,7 @@ function doJoin(data, again) {
     inGame = true;
     body.classList.remove('in-menu');
     body.classList.toggle('spectating', myTeam === 2);
-    if (myTeam < 2 && res.ch !== data[3]) toast(CHARS[data[3]] + ' zaten sahada, Misafir olarak girdin', 3200);
-    else toast(again ? 'Tekrar bağlandın' : 'Oda: ' + res.room, 1800);
+    toast(again ? 'Tekrar bağlandın' : 'Oda: ' + res.room, 1800);
     resize();
   });
 }
@@ -121,7 +122,6 @@ setInterval(() => {
 
 function pollRoom() {
   socket.emit('q', $('fRoom').value, c => {
-    taken = c[3] | 0; showTaken();
     document.querySelectorAll('.team').forEach((b, i) => {
       b.querySelector('small').textContent = i < 2 ? c[i] + '/5' : String(c[2]);
     });
@@ -129,15 +129,18 @@ function pollRoom() {
 }
 
 /* ================================================================= GIRDI */
-const inp = { a: 0, m: 0, kick: false, sprint: false, tackle: false, kickAt: 0 };
+const inp = { a: 0, m: 0, kick: false, sprint: false, tackle: false, dash: false, kickAt: 0 };
+// Fare nisani (yalnizca bilgisayar): ekrandaki konum + sahada hesaplanan birim yon
+const aim = { on: false, mx: 0, my: 0, x: 1, y: 0, len: 0, held: false };
 const keys = new Set();
 let lastSent = '', lastSentAt = 0;
 
-function sendInput(force) {
+function sendInput(force, dir) {
   if (!inGame || myTeam > 1) return;
   const now = performance.now();
   if (!force && now - lastSentAt < 33) return;
-  const p = [Math.round(inp.a * 100), Math.round(inp.m * 100), (inp.kick ? 1 : 0) | (inp.sprint ? 2 : 0) | (inp.tackle ? 4 : 0)];
+  const p = [Math.round(inp.a * 100), Math.round(inp.m * 100), (inp.kick ? 1 : 0) | (inp.sprint ? 2 : 0) | (inp.tackle ? 4 : 0) | (inp.dash ? 8 : 0)];
+  if (dir) p.push(+dir.x.toFixed(3), +dir.y.toFixed(3));   // yalnizca fareyle sut aninda
   const s = p.join();
   if (s === lastSent) return;
   lastSent = s; lastSentAt = now;
@@ -149,7 +152,7 @@ const STICK_R = 46;
 let sid = null, scx = 0, scy = 0;
 
 zone.addEventListener('pointerdown', e => {
-  if (sid !== null) return;
+  if (sid !== null || e.pointerType === 'mouse') return;   // fare nisan icindir
   sid = e.pointerId;
   try { zone.setPointerCapture(sid); } catch (_) {}
   // Joystick parmagin altina gelir; ekrandan tasmaz
@@ -177,12 +180,12 @@ function moveStick(e) {
   else inp.m = 0;
 }
 
-function setKick(v) {
+function setKick(v, dir) {
   if (inp.kick === v) return;
   inp.kick = v;
   if (v) inp.kickAt = performance.now();
   $('bKick').classList.toggle('on', v);
-  sendInput(true);
+  sendInput(true, dir);
 }
 function setSprint(v) { if (inp.sprint !== v) { inp.sprint = v; $('bSprint').classList.toggle('on', v); sendInput(true); } }
 
@@ -193,12 +196,51 @@ function hold(el, fn) {
 hold($('bKick'), setKick);
 hold($('bSprint'), setSprint);
 function setTackle(v) { if (inp.tackle !== v) { inp.tackle = v; $('bTackle').classList.toggle('on', v); sendInput(true); } }
-hold($('bTackle'), setTackle);
+hold($('bTackle'), v => {
+  if (v && !stealOn()) toast('Top kapma 2v2 ve üstünde açık', 1600);
+  setTackle(v);
+});
+function setDash(v) { if (inp.dash !== v) { inp.dash = v; $('bDash').classList.toggle('on', v); sendInput(true); } }
+hold($('bDash'), setDash);
+// server.js ile ayni kural: en az 4 gercek oyuncu
+function stealOn() { let n = 0; for (const m of roster.values()) if (m.team < 2 && m.char !== KEEPER) n++; return n >= 4; }
 
-// Bilgisayar: WASD / oklar, Bosluk = sut, Shift = sprint, E = top kap
+/* Fare: imlec yonune nisan, sol tik basili tut = guc, birak = sut */
+function pcMode(on) { if (body.classList.contains('pc') !== on) { body.classList.toggle('pc', on); if (!on) aim.on = false; } }
+const onField = e => inGame && !lobbyOpen && myTeam < 2 && !e.target.closest('button, #lobby, #menu');
+addEventListener('pointermove', e => {
+  if (e.pointerType !== 'mouse') return;
+  pcMode(true);
+  aim.mx = e.clientX; aim.my = e.clientY; aim.on = true;
+});
+addEventListener('pointerdown', e => {
+  if (e.pointerType !== 'mouse') { pcMode(false); return; }
+  if (e.button !== 0 || !onField(e)) return;
+  aim.mx = e.clientX; aim.my = e.clientY; aim.on = aim.held = true;
+  setKick(true);
+});
+addEventListener('pointerup', e => {
+  if (e.pointerType !== 'mouse' || e.button !== 0 || !aim.held) return;
+  aim.mx = e.clientX; aim.my = e.clientY; aim.held = false;
+  updateAim();
+  setKick(false, aim);
+});
+let selfPos = null;                                  // kendi oyuncunun ekrandaki son konumu
+function updateAim() {
+  if (!aim.on || !selfPos) return;
+  const q = r3 ? r3.pick(aim.mx, aim.my) : [(aim.mx - vw / 2) / scale + cam.x, ((aim.my - vh / 2) / scale + cam.y) / T];
+  if (!q) return;
+  const dx = q[0] - selfPos.x, dy = q[1] - selfPos.y, d = Math.hypot(dx, dy);
+  if (d > 4) { aim.x = dx / d; aim.y = dy / d; }
+  aim.len = clamp(d, 60, 230);
+}
+
+// Bilgisayar: WASD / oklar, Bosluk = sut, Shift = sprint, E = top kap, Q = calim
 function onKey(e, down) {
   if (!inGame || lobbyOpen) return;
-  if (e.code === 'KeyE') { setTackle(down); return; }
+  pcMode(true);
+  if (e.code === 'KeyE') { if (down && !stealOn()) toast('Top kapma 2v2 ve üstünde açık', 1600); setTackle(down); return; }
+  if (e.code === 'KeyQ') { setDash(down); return; }
   if (e.code === 'Space') { e.preventDefault(); setKick(down); return; }
   if (e.key === 'Shift') { setSprint(down); return; }
   if (!/^(Key[WASD]|Arrow(Up|Down|Left|Right))$/.test(e.code)) return;
@@ -213,7 +255,7 @@ function onKey(e, down) {
 addEventListener('keydown', e => { if (!e.repeat || e.code === 'Space') onKey(e, true); });
 addEventListener('keyup', e => onKey(e, false));
 
-function releaseAll() { keys.clear(); inp.m = 0; endStick(); setKick(false); setSprint(false); setTackle(false); }
+function releaseAll() { keys.clear(); inp.m = 0; endStick(); setKick(false); setSprint(false); setTackle(false); setDash(false); aim.held = false; }
 addEventListener('blur', releaseAll);
 document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); else { off = null; wake(); } });
 
@@ -251,6 +293,7 @@ function noise(freq, dur, vol, attack = 0.005) {
 }
 const sfx = {
   kick: p => { tone('sine', 170 + p * 60, 55, 0.13, 0.35 + p * 0.3); noise(1400, 0.05, 0.12 + p * 0.15); },
+  dash: () => noise(2200, 0.16, 0.22),
   steal: () => { noise(700, 0.16, 0.3); tone('triangle', 330, 660, 0.12, 0.2, 0.05); },
   bounce: () => tone('triangle', 240, 110, 0.09, 0.16),
   whistle: (n = 1) => { for (let i = 0; i < n; i++) { tone('square', 2350, 2300, 0.2, 0.05, i * 0.27); tone('square', 2480, 2420, 0.2, 0.04, i * 0.27); } },
@@ -268,6 +311,7 @@ function resize() {
   cv.width = Math.round(vw * dpr); cv.height = Math.round(vh * dpr);
   // Telefonda karakterler buyuk gorunsun, ama dunya disi bosluk cikmasin
   scale = Math.max(Math.min(vh / 560, vw / 1000), vh / (WY1 - WY0), vw / (WX1 - WX0));
+  if (r3) { bg = null; crowd = []; r3.resize(vw, vh); bakeSprites(); return; }   // 3D'de 2.5D bitmap'leri bellekte tutma
   buildScene();
   bakeSprites();
 }
@@ -282,6 +326,33 @@ function rr(g, x, y, w, h, r) {
   g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
   g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r);
   g.closePath();
+}
+
+function drawLines(g) {                              // cizgiler, saha koordinatinda (2.5D ve 3D ortak)
+  g.strokeStyle = '#f7fff2'; g.fillStyle = '#f7fff2'; g.lineWidth = 5; g.lineJoin = 'miter'; g.lineCap = 'butt';
+  g.strokeRect(0, 0, W, H);
+  g.beginPath(); g.moveTo(W / 2, 0); g.lineTo(W / 2, H); g.stroke();
+  g.beginPath(); g.arc(W / 2, H / 2, 120, 0, TAU); g.stroke();
+  g.beginPath(); g.arc(W / 2, H / 2, 8, 0, TAU); g.fill();
+  for (const s of [0, 1]) {
+    const X = v => (s ? W - v : v);
+    for (const [d, hh] of [[210, 230], [85, 155]]) {
+      g.beginPath(); g.moveTo(X(0), H / 2 - hh); g.lineTo(X(d), H / 2 - hh); g.lineTo(X(d), H / 2 + hh); g.lineTo(X(0), H / 2 + hh); g.stroke();
+    }
+    g.beginPath(); g.arc(X(150), H / 2, 7, 0, TAU); g.fill();
+    const th = Math.acos(60 / 100);
+    g.beginPath(); s ? g.arc(X(150), H / 2, 100, Math.PI - th, Math.PI + th) : g.arc(150, H / 2, 100, -th, th); g.stroke();
+    for (const cy of [0, H]) {
+      g.beginPath();
+      g.arc(X(0), cy, 26, s ? Math.PI / 2 : 0, s ? Math.PI : Math.PI / 2, false);
+      if (cy) { g.beginPath(); g.arc(X(0), cy, 26, s ? Math.PI : -Math.PI / 2, s ? Math.PI * 1.5 : 0); }
+      g.stroke();
+    }
+    // Kale icinin zemini
+    g.fillStyle = 'rgba(20,70,35,.22)';
+    g.fillRect(s ? W : -GD, GY1, GD, GY2 - GY1);
+    g.fillStyle = '#f7fff2';
+  }
 }
 
 // Degismeyen her sey tek sefer cizilip bitmap olarak saklanir
@@ -313,30 +384,7 @@ function buildScene() {
 
   // Cizgiler
   g.save(); g.scale(1, T);
-  g.strokeStyle = '#f7fff2'; g.fillStyle = '#f7fff2'; g.lineWidth = 5; g.lineJoin = 'miter'; g.lineCap = 'butt';
-  g.strokeRect(0, 0, W, H);
-  g.beginPath(); g.moveTo(W / 2, 0); g.lineTo(W / 2, H); g.stroke();
-  g.beginPath(); g.arc(W / 2, H / 2, 120, 0, TAU); g.stroke();
-  g.beginPath(); g.arc(W / 2, H / 2, 8, 0, TAU); g.fill();
-  for (const s of [0, 1]) {
-    const X = v => (s ? W - v : v);
-    for (const [d, hh] of [[210, 230], [85, 155]]) {
-      g.beginPath(); g.moveTo(X(0), H / 2 - hh); g.lineTo(X(d), H / 2 - hh); g.lineTo(X(d), H / 2 + hh); g.lineTo(X(0), H / 2 + hh); g.stroke();
-    }
-    g.beginPath(); g.arc(X(150), H / 2, 7, 0, TAU); g.fill();
-    const th = Math.acos(60 / 100);
-    g.beginPath(); s ? g.arc(X(150), H / 2, 100, Math.PI - th, Math.PI + th) : g.arc(150, H / 2, 100, -th, th); g.stroke();
-    for (const cy of [0, H]) {
-      g.beginPath();
-      g.arc(X(0), cy, 26, s ? Math.PI / 2 : 0, s ? Math.PI : Math.PI / 2, false);
-      if (cy) { g.beginPath(); g.arc(X(0), cy, 26, s ? Math.PI : -Math.PI / 2, s ? Math.PI * 1.5 : 0); }
-      g.stroke();
-    }
-    // Kale icinin zemini
-    g.fillStyle = 'rgba(20,70,35,.22)';
-    g.fillRect(s ? W : -GD, GY1, GD, GY2 - GY1);
-    g.fillStyle = '#f7fff2';
-  }
+  drawLines(g);
   g.restore();
 
   // Ust tribun ve reklam panosu
@@ -539,61 +587,71 @@ const QUOTES = [
 const QFONT = '800 26px ' + FONT, QCOL = ['#ffd23e', '#7fe3ff', '#ff9d7a', '#a6f08a'];
 let qw = null, qTotal = 0;                           // yazi genislikleri (bir kez olculur)
 
+let bx = ctx;                                        // panonun cizildigi baglam
 function adIcon(k, x, y) {
-  const c = (col, fn) => { ctx.fillStyle = col; ctx.beginPath(); fn(); ctx.fill(); };
+  const c = (col, fn) => { bx.fillStyle = col; bx.beginPath(); fn(); bx.fill(); };
   if (k === 'burger') {
-    c('#f2a33a', () => { ctx.moveTo(x - 16, y - 2); ctx.quadraticCurveTo(x - 15, y - 16, x, y - 16); ctx.quadraticCurveTo(x + 15, y - 16, x + 16, y - 2); });
-    c('#67c04a', () => ctx.rect(x - 18, y - 1, 36, 4)); c('#5b2a17', () => ctx.rect(x - 16, y + 3, 32, 5));
-    c('#f2a33a', () => { ctx.moveTo(x - 16, y + 9); ctx.lineTo(x + 16, y + 9); ctx.quadraticCurveTo(x + 15, y + 16, x + 9, y + 16); ctx.lineTo(x - 9, y + 16); ctx.quadraticCurveTo(x - 15, y + 16, x - 16, y + 9); });
+    c('#f2a33a', () => { bx.moveTo(x - 16, y - 2); bx.quadraticCurveTo(x - 15, y - 16, x, y - 16); bx.quadraticCurveTo(x + 15, y - 16, x + 16, y - 2); });
+    c('#67c04a', () => bx.rect(x - 18, y - 1, 36, 4)); c('#5b2a17', () => bx.rect(x - 16, y + 3, 32, 5));
+    c('#f2a33a', () => { bx.moveTo(x - 16, y + 9); bx.lineTo(x + 16, y + 9); bx.quadraticCurveTo(x + 15, y + 16, x + 9, y + 16); bx.lineTo(x - 9, y + 16); bx.quadraticCurveTo(x - 15, y + 16, x - 16, y + 9); });
   } else if (k === 'cup') {
-    c('#5a2f1a', () => { ctx.moveTo(x - 14, y - 6); ctx.lineTo(x + 10, y - 6); ctx.quadraticCurveTo(x + 9, y + 14, x - 2, y + 14); ctx.quadraticCurveTo(x - 13, y + 14, x - 14, y - 6); });
-    ctx.strokeStyle = '#5a2f1a'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(x + 10, y + 1, 6, -1.4, 1.5);
-    ctx.moveTo(x - 7, y - 10); ctx.quadraticCurveTo(x - 11, y - 14, x - 7, y - 18); ctx.moveTo(x + 2, y - 10); ctx.quadraticCurveTo(x - 2, y - 14, x + 2, y - 18); ctx.stroke();
+    c('#5a2f1a', () => { bx.moveTo(x - 14, y - 6); bx.lineTo(x + 10, y - 6); bx.quadraticCurveTo(x + 9, y + 14, x - 2, y + 14); bx.quadraticCurveTo(x - 13, y + 14, x - 14, y - 6); });
+    bx.strokeStyle = '#5a2f1a'; bx.lineWidth = 3; bx.beginPath(); bx.arc(x + 10, y + 1, 6, -1.4, 1.5);
+    bx.moveTo(x - 7, y - 10); bx.quadraticCurveTo(x - 11, y - 14, x - 7, y - 18); bx.moveTo(x + 2, y - 10); bx.quadraticCurveTo(x - 2, y - 14, x + 2, y - 18); bx.stroke();
   } else if (k === 'axe') {
-    ctx.strokeStyle = '#d9a066'; ctx.lineWidth = 4.5; ctx.beginPath(); ctx.moveTo(x - 9, y + 16); ctx.lineTo(x + 7, y - 14); ctx.stroke();
-    c('#e8eef2', () => { ctx.moveTo(x - 1, y - 14); ctx.quadraticCurveTo(x + 16, y - 20, x + 17, y + 2); ctx.quadraticCurveTo(x + 8, y - 5, x - 1, y - 1); });
-  } else c('#ffd36b', () => { ctx.moveTo(x, y - 14); ctx.lineTo(x + 12, y); ctx.lineTo(x, y + 14); ctx.lineTo(x - 12, y); });
+    bx.strokeStyle = '#d9a066'; bx.lineWidth = 4.5; bx.beginPath(); bx.moveTo(x - 9, y + 16); bx.lineTo(x + 7, y - 14); bx.stroke();
+    c('#e8eef2', () => { bx.moveTo(x - 1, y - 14); bx.quadraticCurveTo(x + 16, y - 20, x + 17, y + 2); bx.quadraticCurveTo(x + 8, y - 5, x - 1, y - 1); });
+  } else c('#ffd36b', () => { bx.moveTo(x, y - 14); bx.lineTo(x + 12, y); bx.lineTo(x, y + 14); bx.lineTo(x - 12, y); });
 }
 
 function drawAd(ad, y, x0, x1, t) {
-  ctx.fillStyle = ad.bg; ctx.fillRect(x0, y, x1 - x0, BOARD_H);
-  ctx.fillStyle = ad.line; ctx.fillRect(x0, y + 3, x1 - x0, 2.5); ctx.fillRect(x0, y + BOARD_H - 5.5, x1 - x0, 2.5);
-  ctx.font = ad.f; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-  ad.w = ad.w || ctx.measureText(ad.t).width;
+  bx.fillStyle = ad.bg; bx.fillRect(x0, y, x1 - x0, BOARD_H);
+  bx.fillStyle = ad.line; bx.fillRect(x0, y + 3, x1 - x0, 2.5); bx.fillRect(x0, y + BOARD_H - 5.5, x1 - x0, 2.5);
+  bx.font = ad.f; bx.textAlign = 'left'; bx.textBaseline = 'middle';
+  ad.w = ad.w || bx.measureText(ad.t).width;
   const step = ad.w + 130, my = y + BOARD_H / 2;
   for (let x = Math.floor((x0 + t * 26) / step) * step - t * 26; x < x1; x += step) {
     adIcon(ad.icon, x + 32, my);
-    ctx.fillStyle = ad.fg; ctx.fillText(ad.t, x + 62, my + 1.5);
+    bx.fillStyle = ad.fg; bx.fillText(ad.t, x + 62, my + 1.5);
   }
 }
 
-function drawQuotes(p, y, x0, x1) {
-  ctx.fillStyle = '#0b1016'; ctx.fillRect(x0, y, x1 - x0, BOARD_H);
-  ctx.font = QFONT; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-  if (!qw) { qw = QUOTES.map(q => ctx.measureText(q).width); qTotal = qw.reduce((a, w) => a + w + 150, 0); }
+function drawQuotes(p, y, x0, x1, lo, hi) {
+  bx.fillStyle = '#0b1016'; bx.fillRect(x0, y, x1 - x0, BOARD_H);
+  bx.font = QFONT; bx.textAlign = 'left'; bx.textBaseline = 'middle';
+  if (!qw) { qw = QUOTES.map(q => bx.measureText(q).width); qTotal = qw.reduce((a, w) => a + w + 150, 0); }
   // Sagdan girer, son soz soldan cikinca biter
-  let x = WX1 - p * (qTotal + WX1 - WX0);
+  let x = hi - p * (qTotal + hi - lo);
   for (let i = 0; i < QUOTES.length; x += qw[i] + 150, i++) {
     if (x > x1 || x + qw[i] + 90 < x0) continue;
-    ctx.fillStyle = QCOL[i % 4]; ctx.fillText(QUOTES[i], x, y + BOARD_H / 2 + 1);
-    if (i < QUOTES.length - 1) { ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(x + qw[i] + 75, y + BOARD_H / 2, 5, 0, TAU); ctx.fill(); }
+    bx.fillStyle = QCOL[i % 4]; bx.fillText(QUOTES[i], x, y + BOARD_H / 2 + 1);
+    if (i < QUOTES.length - 1) { bx.fillStyle = '#fff'; bx.beginPath(); bx.arc(x + qw[i] + 75, y + BOARD_H / 2, 5, 0, TAU); bx.fill(); }
   }
 }
 
-function drawBoard(x0, x1) {
+function drawBoard(x0, x1, lo = WX0, hi = WX1) {
   const y = BOARD_Y - BOARD_H, ms = Date.now() % (ADS.length * AD_MS + QUOTE_MS);
-  x0 = Math.max(x0, WX0); x1 = Math.min(x1, WX1);
-  ctx.save(); ctx.beginPath(); ctx.rect(x0, y, x1 - x0, BOARD_H); ctx.clip();
+  x0 = Math.max(x0, lo); x1 = Math.min(x1, hi);
+  bx.save(); bx.beginPath(); bx.rect(x0, y, x1 - x0, BOARD_H); bx.clip();
   const i = Math.floor(ms / AD_MS), inT = ms - i * AD_MS, t = ms / 1000;
   if (i < ADS.length) {
     const k = i ? clamp(inT / 380, 0, 1) : 1, s = (1 - (1 - k) * (1 - k)) * BOARD_H;   // yukari kayarak degisir
     if (s < BOARD_H) drawAd(ADS[i - 1], y - s, x0, x1, t);
     drawAd(ADS[i], y + BOARD_H - s, x0, x1, t);
-  } else drawQuotes((ms - ADS.length * AD_MS) / QUOTE_MS, y, x0, x1);
+  } else drawQuotes((ms - ADS.length * AD_MS) / QUOTE_MS, y, x0, x1, lo, hi);
   // LED satirlari
-  ctx.fillStyle = 'rgba(0,0,0,.13)';
-  ctx.beginPath(); for (let l = y + 2; l < y + BOARD_H; l += 4) ctx.rect(x0, l, x1 - x0, 1); ctx.fill();
-  ctx.restore();
+  bx.fillStyle = 'rgba(0,0,0,.13)';
+  bx.beginPath(); for (let l = y + 2; l < y + BOARD_H; l += 4) bx.rect(x0, l, x1 - x0, 1); bx.fill();
+  bx.restore();
+}
+
+// Ayni panoyu 3D dokusuna cizer
+function paintBoard(g, w, h) {
+  const k = h / BOARD_H, lo = WX0, hi = lo + w / k;
+  bx = g;
+  g.setTransform(k, 0, 0, k, -lo * k, -(BOARD_Y - BOARD_H) * k);
+  drawBoard(lo, hi, lo, hi);
+  bx = ctx;
 }
 
 /* ================================================================= EFEKT */
@@ -707,9 +765,7 @@ function drawSprite(g, img, q, v, kick) {
 }
 
 function drawPlayer(p) {
-  const v = p.v, ca = Math.cos(v.a), X = p.x, Y = p.y * T, run = v.run;
-  // Saga giderken normal, sola giderken aynali; dik kosuda son yon korunur
-  if (ca > 0.2) v.dir = 1; else if (ca < -0.2) v.dir = -1;
+  const v = p.v, X = p.x, Y = p.y * T, run = v.run;
   const kick = v.kick > 0 ? Math.sin((1 - v.kick / 0.24) * Math.PI) : 0;
   const hop = Math.abs(Math.sin(v.phase)) * run;
 
@@ -726,13 +782,32 @@ function drawPlayer(p) {
   ctx.save();
   ctx.translate(X, Y - hop * 4.5);
   ctx.scale(v.dir * U * (1 - hop * 0.03), U * (1 + breath + hop * 0.04 - (run - hop) * 0.03));
-  ctx.rotate(Math.sin(v.phase) * 0.045 * run + (v.sprint ? 0.1 : 0.035) * run - kick * 0.14 - v.slide * 0.5 + (v.stun ? Math.sin(v.idle * 9) * 0.09 : 0));
+  ctx.rotate(Math.sin(v.phase) * 0.045 * run + (v.sprint ? 0.1 : 0.035) * run - kick * 0.14 - v.slide * 0.5 + v.lean * 0.32 + (v.stun ? Math.sin(v.idle * 9) * 0.09 : 0));
   drawSprite(ctx, spr.s, spr.q, v, Math.max(kick, v.slide));
   ctx.restore();
-  if (v.stun) {                                      // sersemleme yildizlari
-    ctx.fillStyle = '#ffe07a';
-    for (let i = 0; i < 3; i++) { const a = v.idle * 3 + i * 2.1; ctx.beginPath(); ctx.arc(X + Math.cos(a) * 17, Y - SPR_H - 2 + Math.sin(a) * 5, 2.8, 0, TAU); ctx.fill(); }
+  if (v.lock) {                                      // topu kaptirdi: basinda donen yildizlar
+    ctx.fillStyle = '#ffd23e'; ctx.strokeStyle = '#17324a'; ctx.lineWidth = 1.2;
+    for (let i = 0; i < 4; i++) { const a = v.idle * 3 + i * TAU / 4; star(X + Math.cos(a) * 19, Y - SPR_H - 1 + Math.sin(a) * 5.5, 5.5 + Math.sin(a) * 1.2, v.idle * 2); }
   }
+}
+
+function star(x, y, r, rot) {
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) { const a = rot + i * Math.PI / 5, q = i & 1 ? r * 0.45 : r; ctx.lineTo(x + Math.cos(a) * q, y + Math.sin(a) * q); }
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+}
+
+// Nisan: oyuncudan imlece kesikli cizgi + ok ucu (yalnizca fareyle oynarken)
+function drawAim(p) {
+  const x0 = p.x + aim.x * 36, y0 = p.y + aim.y * 36, L = aim.len, X = d => p.x + aim.x * d, Y = d => (p.y + aim.y * d) * T;
+  const k = inp.kick ? clamp((performance.now() - inp.kickAt) / CHARGE_MS, 0, 1) : 0;
+  ctx.globalAlpha = inp.kick ? 0.95 : 0.5;
+  ctx.strokeStyle = ctx.fillStyle = k > 0.8 ? '#ff6a5e' : k > 0.45 ? '#ffc632' : '#ffffff';
+  ctx.lineWidth = 4; ctx.lineCap = 'round'; ctx.setLineDash([2, 11]);
+  ctx.beginPath(); ctx.moveTo(x0, y0 * T); ctx.lineTo(X(L), Y(L)); ctx.stroke(); ctx.setLineDash([]);
+  const nx = -aim.y * 9, ny = aim.x * 9, bx = p.x + aim.x * (L + 4), by = p.y + aim.y * (L + 4);
+  ctx.beginPath(); ctx.moveTo(X(L + 22), Y(L + 22)); ctx.lineTo(bx + nx, (by + ny) * T); ctx.lineTo(bx - nx, (by - ny) * T); ctx.closePath(); ctx.fill();
+  ctx.globalAlpha = 1;
 }
 
 function drawNames(list) {                           // yalnizca kullanici adi (bossa karakter adi)
@@ -947,7 +1022,7 @@ function frame(now) {
   rollBall(dx, dy);
   trailT = Math.max(0, trailT - dt);
   if (bsp > 6000) trail.length = 0;                  // santraya isinlandi
-  if (trailT > 0) { trail.push([view.bx, view.by * T - view.bz * Z - BR * 0.75]); if (trail.length > 13) trail.shift(); }
+  if (trailT > 0) { trail.push([view.bx, view.by * T - view.bz * Z - BR * 0.75, view.bx, view.by, view.bz]); if (trail.length > 13) trail.shift(); }
   else trail.length = 0;
 
   ents.length = 0;
@@ -956,15 +1031,21 @@ function frame(now) {
     p.r = p.r || roster.get(p.id);
     if (!p.r || p.r.team > 1) continue;
     let v = vis.get(p.id);
-    if (!v) vis.set(p.id, v = { x: p.x, y: p.y, a: p.a, phase: 0, run: 0, kick: 0, idle: rnd(0, 7), dust: 0, slide: 0, stun: false, dir: Math.cos(p.a) < 0 ? -1 : 1, sprint: false });
+    if (!v) vis.set(p.id, v = { x: p.x, y: p.y, a: p.a, phase: 0, run: 0, kick: 0, idle: rnd(0, 7), dust: 0, slide: 0, lean: 0, dash: false, stun: false, lock: false, dir: Math.cos(p.a) < 0 ? -1 : 1, sprint: false });
     const mx = p.x - v.x, my = p.y - v.y, md = Math.hypot(mx, my), sp = md > 80 ? 0 : md / dt;
-    v.x = p.x; v.y = p.y; v.a = p.a; v.idle += dt * 2; v.sprint = !!(p.st & 2); v.stun = !!(p.st & 32);
+    v.x = p.x; v.y = p.y; v.a = p.a; v.idle += dt * 2; v.sprint = !!(p.st & 2); v.stun = !!(p.st & 32); v.lock = !!(p.st & 64);
+    const ds = !!(p.st & 128);
+    if (ds && !v.dash) { sfx.dash(); ring(p.x, p.y, 26); dust(p.x, p.y, Math.cos(p.a), Math.sin(p.a), 8); if (p.id === myId) cool('bDash'); }
+    if (ds) dust(p.x, p.y, Math.cos(p.a), Math.sin(p.a), 2);
+    v.dash = ds; v.lean = lerp(v.lean, ds ? 1 : 0, 1 - Math.exp(-22 * dt));
     const tk = !!(p.st & 16);
-    if (tk && p.id === myId && now - tackleAt > 600) { tackleAt = now; const b = $('bTackle'); b.classList.remove('cd'); void b.offsetWidth; b.classList.add('cd'); }
+    if (tk && p.id === myId && now - tackleAt > 600) { tackleAt = now; cool('bTackle'); }
     if (tk) dust(p.x, p.y, Math.cos(p.a), Math.sin(p.a), 1);
     v.slide = lerp(v.slide, tk ? 1 : 0, 1 - Math.exp(-(tk ? 26 : 10) * dt));
     v.run = lerp(v.run, clamp(sp / 190, 0, 1), 1 - Math.exp(-14 * dt));
     v.phase += Math.min(md, 30) * 0.062;
+    const ca = Math.cos(p.a);
+    if (ca > 0.2) v.dir = 1; else if (ca < -0.2) v.dir = -1;   // saga normal, sola aynali; dik kosuda son yon
     if (v.kick > 0) v.kick -= dt;
     v.dust -= dt * (v.sprint ? 2.2 : 1);
     if (v.run > 0.75 && v.dust <= 0) { v.dust = 0.13; dust(p.x - Math.cos(p.a) * 8, p.y - Math.sin(p.a) * 8, Math.cos(p.a), Math.sin(p.a), v.sprint ? 2 : 1); }
@@ -972,10 +1053,19 @@ function frame(now) {
     if (p.id === myId) me = p;
     ents.push(p);
   }
+  selfPos = me;
+  if (me && me.v.lock !== locked) {                  // kilitliyken tuslar soluk
+    locked = me.v.lock; body.classList.toggle('locked', locked);
+    if (locked) { aim.held = false; setKick(false); }
+  }
+  aim.show = !!me && aim.on && !lobbyOpen && !locked && view.phase !== END;
+  if (aim.show) updateAim();
   stepParts(dt);
   shake = shake < 0.2 ? 0 : shake * Math.exp(-9 * dt);
   cheerT = Math.max(0, cheerT - dt);
   for (const n of net) { n.t += dt; n.amp = n.amp < 0.3 ? 0 : n.amp * Math.exp(-1.9 * dt); }
+
+  if (r3) { r3.render(dt, now, me); return; }
 
   /* --- kamera --- */
   const cw = vw / scale, ch = vh / scale;
@@ -1003,6 +1093,7 @@ function frame(now) {
 
   drawGoalBack(0); drawGoalBack(1);
   if (me) drawSelfRing(me);
+  if (aim.show) drawAim(me);
   drawParts(2); drawParts(0);
   drawTrail();
 
@@ -1034,12 +1125,58 @@ function clampMid(v, a, b) { return a > b ? (a + b) / 2 : clamp(v, a, b); }
 function guardFps(raw) {
   if (raw > 0.25 || document.hidden) return;
   slow = raw > 0.024 ? slow + raw : Math.max(0, slow - raw * 0.7);
+  if (r3) {
+    if (slow < 2.5) return;
+    slow = 0;
+    if (r3.lower()) maxParts = 130;
+    else if (inGame && !slowTold) { slowTold = true; toast('Takılıyorsa sol üstteki 3D tuşuna bas, 2.5D daha hafif', 6000); }
+    return;
+  }
   if (slow > 2.5 && Math.min(window.devicePixelRatio || 1, dprCap) > 1) {
     slow = 0; dprCap = dprCap > 1.5 ? 1.5 : 1; maxParts = 130; resize();
   }
 }
 
+/* ==================================================== GRAFIK MODU (3D / 2.5D)
+ * want3 = oyuncunun tercihi, r3 = calisan 3D motoru (null ise 2.5D cizilir). */
+var r3 = null, want3 = true, slowTold = false;      // var: ilk resize()'dan once de okunur
+const api3 = {
+  get W() { return W; }, get H() { return H; }, get GY1() { return GY1; }, get GY2() { return GY2; },
+  get myId() { return myId; }, get inGame() { return inGame; }, get trailT() { return trailT; },
+  get shake() { return shake; }, get cheerT() { return cheerT; },
+  view, ents, parts, trail, net, inp, aim, sprites, PENT, SEAM, GH, GD, TOPD, BR, CW, CH, AX, AY, U, FONT, CHARGE_MS,
+  drawLines, drawSprite, paintBoard, shrink, ballMatrix: () => M,
+  onLost() { set3D(false, false); toast('3D durdu, 2.5D görünüme geçildi', 3500, true); },
+  // Top ekran disindaysa kenarda ok (x, y: -1..1 ekran konumu)
+  pointer(x, y, show) {
+    const e = $('ptr');
+    if (e.hidden === (show && inGame)) e.hidden = !(show && inGame);
+    if (e.hidden) return;
+    const px = clamp((x + 1) / 2 * vw, 30, vw - 30), py = clamp((1 - y) / 2 * vh, 30, vh - 30);
+    e.style.transform = `translate(${px}px,${py}px) rotate(${Math.atan2(-y, x)}rad)`;
+  }
+};
+
+function set3D(on, save = true) {
+  want3 = on;
+  if (save) store.set('hs_gfx', on ? '3d' : '2d');
+  if (!on && r3) { r3.dispose(); r3 = null; $('ptr').hidden = true; }
+  if (on && !r3 && window.createRender3D) {
+    r3 = createRender3D(api3);
+    if (!r3) { want3 = false; if (save) toast('3D açılamadı (internet ya da cihaz desteği), 2.5D ile devam', 3500, true); }
+  }
+  slow = 0; maxParts = 240;
+  body.classList.toggle('g3', !!r3);
+  $('gfx').textContent = 'Grafik: ' + (want3 ? '3D' : '2.5D');
+  $('bGfx').textContent = want3 ? '3D' : '2.5D';
+  resize();
+}
+for (const id of ['gfx', 'bGfx']) $(id).addEventListener('click', () => set3D(!want3));
+
 /* =============================================================== ARAYUZ */
+// Bekleme suresi gostergesi: CSS animasyonunu bastan baslatir
+function cool(id) { const b = $(id); b.classList.remove('cd'); void b.offsetWidth; b.classList.add('cd'); }
+let locked = false;
 let lobbyPending = false, tackleAt = -9999;
 let lastPhase = -1, lastKey = '', lastCount = 0, lastSta = -1, bigT = 0, toastT = 0;
 
@@ -1104,17 +1241,14 @@ $('fRoom').addEventListener('change', () => socket.connected && pollRoom());
 
 /* Karakter secici */
 let charId = clamp(parseInt(store.get('hs_char'), 10) || 0, 0, GUEST);
-let taken = 0;                                       // odada kullanilan karakterler (bit maskesi)
 const pv = $('pv'), pg = pv.getContext('2d');
 const pose = { phase: 0, run: 0, idle: 0, slide: 0 };
 function setChar(i, dir) {
   charId = (i + GUEST + 1) % (GUEST + 1);
   $('cName').textContent = charId === GUEST ? 'Misafir / Default' : CHARS[charId];
-  showTaken();
   store.set('hs_char', charId);
   pose.slide = dir || 0; pose.run = dir ? 1 : 0;
 }
-function showTaken() { $('cTaken').textContent = taken >> charId & 1 ? 'Şu an sahada, Misafir olarak girersin' : ''; }
 $('cPrev').addEventListener('click', () => setChar(charId - 1, -1));
 $('cNext').addEventListener('click', () => setChar(charId + 1, 1));
 setChar(charId, 0);
@@ -1267,6 +1401,9 @@ $('bShare').addEventListener('click', async () => {
 // iOS sesi ancak dokunusla acar; geri donuslerde tekrar dene
 addEventListener('pointerdown', () => { if (ac && ac.state !== 'running') ac.resume(); });
 
-resize();
+want3 = store.get('hs_gfx') !== '2d';
+set3D(want3, false);                                 // Three.js inene kadar 2.5D cizilir
+// render3d.js ve Three.js "defer" ile iner; hazir olunca 3D acilir
+addEventListener('load', () => { if (want3 && !r3) set3D(true, false); });
 requestAnimationFrame(frame);
 })();

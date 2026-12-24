@@ -15,6 +15,7 @@
 </head>
 <body class="in-menu">
 <canvas id="c"></canvas>
+<div id="ptr" hidden></div>
 
 <!-- Oyun arayuzu -->
 <div id="hud">
@@ -27,6 +28,7 @@
   <div id="tl">
     <button id="bMenu" class="mini" aria-label="Oda menüsü">☰</button>
     <button id="bShare" class="mini" aria-label="Oda bağlantısını paylaş">🔗</button>
+    <button id="bGfx" class="mini" aria-label="Grafik: 3D veya 2.5D">3D</button>
   </div>
   <div id="tr">
     <span id="ping"></span>
@@ -37,6 +39,7 @@
     <div id="stick"><i id="knob"></i></div>
     <button id="bSprint" class="act"><b>⚡</b><span>HIZLAN</span></button>
     <button id="bTackle" class="act"><b>🦶</b><span>KAP</span></button>
+    <button id="bDash" class="act"><b>💨</b><span>ÇALIM</span></button>
     <button id="bKick" class="act"><b>⚽</b><span>ŞUT</span></button>
   </div>
 </div>
@@ -89,6 +92,7 @@
     <header>
       <h1>Halı Saha</h1>
       <p>Kaybeden çay ısmarlar.</p>
+      <button type="button" id="gfx">Grafik: 3D</button>
     </header>
     <div class="cols">
       <div class="col">
@@ -104,7 +108,6 @@
           <button type="button" id="cNext" class="arrow" aria-label="Sonraki karakter">&gt;</button>
         </div>
         <strong id="cName" aria-live="polite"></strong>
-        <small id="cTaken" aria-live="polite"></small>
       </div>
       <div class="col">
         <span class="lbl" id="lblTeam">Takımın</span>
@@ -122,5 +125,8 @@
 
 <script src="/socket.io/socket.io.js"></script>
 <script src="game.js"></script>
+<!-- 3D: yalnizca CDN'den tek dosya. Inmezse oyun 2.5D ile devam eder. -->
+<script defer src="https://cdn.jsdelivr.net/npm/three@0.147.0/build/three.min.js"></script>
+<script defer src="render3d.js"></script>
 </body>
 </html>
