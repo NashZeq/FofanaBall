@@ -1,6 +1,6 @@
 {
   "name": "hali-saha",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Mobil tarayicilar icin gercek zamanli 2D futbol oyunu",
   "main": "server.js",
   "private": true,

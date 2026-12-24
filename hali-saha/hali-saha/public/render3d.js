@@ -335,16 +335,16 @@ window.createRender3D = function (api) {
       const o = p.v && getPlayer(p);
       if (!o) continue;
       o.seen = true;
-      const v = p.v, run = v.run, kick = v.kick > 0 ? Math.sin((1 - v.kick / 0.24) * Math.PI) : 0, act = Math.max(kick, v.slide);
+      const v = p.v, run = v.run, kick = v.kick > 0 ? Math.sin((1 - v.kick / 0.24) * Math.PI) : 0, act = Math.max(kick, v.slide, v.dive * 0.5);
       const x = p.x - W / 2, z = p.y - H / 2, hop = Math.abs(Math.sin(v.phase)) * run;
       const f = act > 0.66 ? 10 : act > 0.25 ? 9 : v.wind > 0.35 && run < 0.4 ? 11 : run > 0.25 ? ((v.phase / TAU * 8 + 0.5 | 0) % 8 + 8) % 8 : 8;
       setFrame(o.map, o.spr, f, v.dir * v.turn);     // saga normal, sola aynali; rulette doner
       if (v.ghosts.length || o.gh.length) drawGhosts(o, v);
       const br = (1 - run) * Math.sin(v.idle * 1.3) * 0.014;
       o.spr.scale.set(SW * Math.abs(v.turn) * (1 - hop * 0.045 + (run - hop) * 0.035), SH * (1 + br + hop * 0.06 - (run - hop) * 0.05), 1);
-      o.spr.position.set(x, 1 + hop * 6 + v.slide * 9, z);
-      o.spr.material.rotation = -v.dir * (Math.sin(v.phase) * 0.045 * run + (v.sprint ? 0.1 : 0.035) * run - kick * 0.14 - v.slide * 1.2 - v.wind * 0.11 + v.lean * 0.32) + (v.stun && v.slide < 0.3 ? Math.sin(v.idle * 9) * 0.09 : 0);
-      o.sh.position.set(x - v.dir * v.slide * 16, 0.6, z); o.sh.scale.set(25 - hop * 4 + v.slide * 14, 1, 17 - hop * 3);
+      o.spr.position.set(x - v.dir * v.dive * 26, 1 + hop * 6 + v.slide * 9 + v.dive * 13 + v.air * 24, z);
+      o.spr.material.rotation = -v.dir * (Math.sin(v.phase) * 0.045 * run + (v.sprint ? 0.1 : 0.035) * run - kick * 0.14 - v.slide * 1.2 - v.wind * 0.11 + v.lean * 0.32 + v.dive * 1.4) + (v.stun && v.slide < 0.3 && v.dive < 0.3 ? Math.sin(v.idle * 9) * 0.09 : 0);
+      o.sh.position.set(x - v.dir * v.slide * 16, 0.6, z); o.sh.scale.set(25 - hop * 4 + (v.slide + v.dive) * 14, 1, 17 - hop * 3);
       o.nm.position.set(x, 0, z + 14); o.nm.visible = api.inGame;
     }
     for (const [id, o] of players) if (!o.seen) dropPlayer(id);
@@ -487,6 +487,12 @@ window.createRender3D = function (api) {
   wUp.geometry.applyMatrix4(new T3.Matrix4().makeBasis(new T3.Vector3(0, 1, 0), new T3.Vector3(0, 0, 1), new T3.Vector3(1, 0, 0)));   // dik perde: parlak kenar yerde
   wFloor.renderOrder = 2; wUp.renderOrder = 7;
   wall.add(wFloor, wUp); wall.visible = false; scene.add(wall);
+  // Kaleci topu tutarken ceza sahasi perdesi: on yuz + zemin isigi
+  const hBox = new T3.Group(), hF = new T3.Mesh(wFloor.geometry, mkWall()), hU = new T3.Mesh(wUp.geometry, mkWall());
+  const hL = new T3.LineSegments(new T3.EdgesGeometry(new T3.PlaneGeometry(210, 460)), new T3.LineBasicMaterial({ color: '#d6faff' }));
+  hF.rotation.x = hL.rotation.x = -Math.PI / 2; hF.renderOrder = 2; hU.renderOrder = 7;
+  hF.scale.set(210, 460, 1); hF.position.y = 1.3; hU.scale.set(1, 46, 460); hU.position.y = 23; hL.position.y = 1.8;
+  hBox.add(hF, hU, hL); hBox.visible = false; scene.add(hBox);
 
   const skc = cnv(64, 32);
   { const g = skc.getContext('2d'); g.fillStyle = 'rgba(92,74,38,.8)'; g.fillRect(2, 4, 60, 9); g.fillRect(2, 19, 60, 7); g.fillStyle = 'rgba(24,84,40,.7)'; g.fillRect(2, 14, 60, 3); }
@@ -497,6 +503,13 @@ window.createRender3D = function (api) {
   function drawGround(now) {
     const st = api.view.set;
     wall.visible = !!st && st[1] >= 0;
+    const hb = api.holdBy;
+    hBox.visible = !!hb;
+    if (hb) {
+      const t = hb.r.team, k = 0.75 + Math.sin(now / 180) * 0.25;
+      hBox.position.set(t ? W / 2 - 105 : 105 - W / 2, 0, 0); hU.position.x = t ? -105 : 105;
+      hF.scale.x = t ? -210 : 210; hF.material.opacity = 0.5 * k; hU.material.opacity = 0.45 * k;
+    }
     if (wall.visible) {
       const s = st[2], k = 0.75 + Math.sin(now / 180) * 0.25;
       wall.position.set(st[1] - W / 2, 0, 0);
@@ -522,25 +535,28 @@ window.createRender3D = function (api) {
   }
 
   /* --------------------------------------------------------------- Kamera */
-  const PITCH = 0.75, look = new T3.Vector3(0, 0, 0);
+  // Telefonda kamera daha yuksek ve geride, hedef hafif asagida: tuslar sahayi ortmesin
+  const PITCH = isPC ? 0.75 : 0.86, BACK = isPC ? 1.04 : 1.13, DOWN = isPC ? 0 : -26, look = new T3.Vector3(0, 0, 0);
   let snap = true;
   function moveCamera(dt, me) {
     // Genislik ~1200 birim gorunecek kadar uzakta: saha boyu ekrana sigar
     const vt = Math.tan(camera.fov * Math.PI / 360), need = Math.min(W + 120, 1180 + (W - 1400) * 0.25);
-    const D = Math.max(need / (2 * vt * camera.aspect), (H * 0.8 + 40) / (2 * vt)) * 1.04;
+    const D = Math.max(need / (2 * vt * camera.aspect), (H * 0.8 + 40) / (2 * vt)) * BACK;
     const half = D * vt * camera.aspect, v = api.view;
     const free = me && v.phase !== 4 && v.phase !== 1;
     let tx = (free ? me.x * 0.55 + v.bx * 0.45 : v.bx) - W / 2, tz = (free ? me.y * 0.5 + v.by * 0.5 : v.by) - H / 2;
-    const lim = Math.max(0, W / 2 + 270 - half);
+    const lim = Math.max(0, W / 2 + (isPC ? 270 : 420) - half);
     tx = Math.min(lim, Math.max(-lim, tx));
     tz = tz * 0.42 - 74 - (api.cheerT > 0 ? 40 : 0);
+    // Telefonda kenarlara yaklasinca saha biraz daha yukari cikar: oyuncu tuslarin altinda kalmaz
+    const edge = isPC ? 0 : Math.max(0, Math.abs((free ? me.x : v.bx) / W - 0.5) * 2 - 0.35) * 260;
     // Kendi oyuncun (yoksa top) alt kenardan tasmasin
-    tz = Math.max(tz, (free ? me.y : v.by) - H / 2 - (D * 0.354 - 105));
+    tz = Math.max(tz, (free ? me.y : v.by) - H / 2 - (D * 0.354 - 105 - edge));
     const e = snap ? 1 : 1 - Math.exp(-4.5 * dt); snap = false;
     look.x += (tx - look.x) * e; look.z += (tz - look.z) * e;
     const s = api.shake * 0.8, jx = s * (Math.random() * 2 - 1), jy = s * (Math.random() * 2 - 1);
     camera.position.set(look.x * 0.94 + jx, D * Math.sin(PITCH) + jy, look.z + D * Math.cos(PITCH));
-    camera.lookAt(look.x + jx, jy, look.z);
+    camera.lookAt(look.x + jx, jy + DOWN, look.z);
     camera.updateMatrixWorld();
   }
 

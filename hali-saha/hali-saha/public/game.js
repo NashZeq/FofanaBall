@@ -39,7 +39,19 @@ const body = document.body;
 let keeperTeam = '';
 let myId = 0, myTeam = 2, joined = null, inGame = false;
 let roster = new Map();         // id -> {name, nick, team, char}
-let cfg = { size: 1, min: 3, goals: 5, owner: 0, bots: 0 }, roomCode = '';
+// Oda kurallari: bit, ad, aciklama (server.js ile ayni)
+const R_CARD = 1, R_FOUL = 2, R_PEN = 4, R_STEAL = 8, R_DASH = 16, R_FIRE = 32, R_COUNT = 64;
+const RULES = [
+  [R_CARD, 'Sarı / Mavi Kart', '2. sarıda 15 sn ceza'],
+  [R_FOUL, 'Arkadan Kayma / Faul', 'Serbest vuruş verilir'],
+  [R_PEN, 'Eski Usul Penaltı', 'Ceza sahası içi faulde'],
+  [R_STEAL, 'Top Kapma / Sersemleme', '2v2 ve üstünde'],
+  [R_DASH, 'Şekilli Çalım', 'ÇALIM tuşu'],
+  [R_FIRE, 'Alev Alma', 'Arka arkaya 2 gol'],
+  [R_COUNT, 'Santra 3 sn Geri Sayım', 'Kapalıyken hemen başlar']
+];
+let cfg = { size: 1, min: 3, goals: 5, owner: 0, rules: 127, mode: 0, bot: [-1, -1] }, roomCode = '';
+let wantBots = [-1, -1], wantTouched = false;         // giris ekraninda secilen botlar, odaya girince uygulanir
 const SESSION = Math.random().toString(36).slice(2, 12);   // kopup donunce eski kaydi eslestirir
 let snaps = [];                 // {t, d}
 let events = [];                // render zamani gelince oynatilir
@@ -50,17 +62,17 @@ const vis = new Map();          // id -> gorsel durum (adim fazi vb.)
 const socket = io({ transports: ['websocket', 'polling'], tryAllTransports: true, reconnectionDelay: 500, reconnectionDelayMax: 3000 });
 
 socket.on('r', (list, c) => {
-  cfg = { size: c[0], min: c[1], goals: c[2], owner: c[3], bots: c[4] };
+  cfg = { size: c[0], min: c[1], goals: c[2], owner: c[3], rules: c[4], mode: c[5], bot: [c[6], c[7]] };
   setField(cfg.size);
   const kt = list.filter(m => m[3] === KEEPER).map(m => m[2]).sort().join('');   // '', '0', '1', '01'
   if (inGame && kt !== keeperTeam) toast(kt === '01' ? 'İki kalede de bot kaleci var' : kt ? (kt === '1' ? 'Mavi' : 'Kırmızı') + ' kalede bot kaleci var' : 'Bot kaleci çıktı');
   keeperTeam = kt;
-  roster = new Map(list.map(([id, nick, team, char, yellow]) => [id, { nick, team, char, yellow: yellow | 0, name: nick || CHARS[char] }]));
+  roster = new Map(list.map(([id, nick, team, char, yellow, gk]) => [id, { nick, team, char, gk: !!gk || char === KEEPER, yellow: yellow | 0, name: nick || CHARS[char] }]));
   for (const id of vis.keys()) if (!roster.has(id)) vis.delete(id);
   const self = roster.get(myId);
   if (inGame && self && self.team !== myTeam) { myTeam = self.team; lastSent = ''; vis.delete(myId); body.classList.toggle('spectating', myTeam === 2); }
-  body.classList.toggle('nosteal', !stealOn());
-  renderLobby();
+  btnState();
+  renderLobby(); renderBots();
 });
 
 socket.on('s', d => {
@@ -107,6 +119,12 @@ function doJoin(data, again) {
     inGame = true;
     body.classList.remove('in-menu');
     body.classList.toggle('spectating', myTeam === 2);
+    if (!again && wantTouched) {                     // giris ekranindaki bot secimi
+      wantTouched = false;
+      if (!res.own) setTimeout(() => toast('Botları oda sahibi ayarlıyor', 2600, true), 1900);
+      else if (wantBots[0] < 0) socket.emit('manageBots', { auto: true });
+      else for (const t of [0, 1]) socket.emit('manageBots', { team: t, on: wantBots[t] === 1 });
+    }
     toast(again ? 'Tekrar bağlandın' : 'Oda: ' + res.room, 1800);
     resize();
   });
@@ -125,6 +143,7 @@ function pollRoom() {
     document.querySelectorAll('.team').forEach((b, i) => {
       b.querySelector('small').textContent = i < 2 ? c[i] + '/5' : String(c[2]);
     });
+    poll = c; menuPos();
   });
 }
 
@@ -184,7 +203,7 @@ function moveStick(e) {
  *  - Basili tut: guc dolar, birakinca hemen vurur.
  *  - Kisa dokunus + top ayaginda: FAKE_MS dolana kadar beklenir;
  *    bu surede ikinci basis gelirse sut iptal olur, fake atilir. */
-const FAKE_MS = 300, TAP_MS = 220;
+const FAKE_MS = 250, TAP_MS = 250;
 const tap = { wait: false, eat: false, timer: 0 };
 function setKick(v, dir) { v ? pressKick() : releaseKick(dir); }
 function pressKick() {
@@ -226,17 +245,33 @@ hold($('bKick'), setKick);
 hold($('bSprint'), setSprint);
 function setTackle(v) { if (inp.tackle !== v) { inp.tackle = v; $('bTackle').classList.toggle('on', v); sendInput(true); } }
 hold($('bTackle'), v => {
-  if (v && !stealOn()) toast('Top kapma 2v2 ve üstünde açık', 1600);
+  if (v) stealHint();
   setTackle(v);
 });
 function setDash(v) { if (inp.dash !== v) { inp.dash = v; $('bDash').classList.toggle('on', v); sendInput(true); } }
 hold($('bDash'), setDash);
 // server.js ile ayni kural: en az 4 gercek oyuncu
-function stealOn() { let n = 0; for (const m of roster.values()) if (m.team < 2 && m.char !== KEEPER) n++; return n >= 4; }
+function ruleOn(bit) { return (cfg.rules & bit) !== 0; }
+function stealHint() {
+  if (!ruleOn(R_STEAL)) toast('Top kapma bu odada kapalı', 1600);
+  else if (!stealOn() && !gkIn) toast('Top kapma 2v2 ve üstünde açık', 1600);
+}
+let gkIn = false, lastBtn = '';                       // kaleciyim ve kendi ceza sahamdayim
+function btnState() {
+  const k = [stealOn() || (gkIn && ruleOn(R_STEAL)), gkIn || ruleOn(R_DASH), gkIn].join();
+  if (k === lastBtn) return;
+  lastBtn = k;
+  body.classList.toggle('nosteal', !(stealOn() || (gkIn && ruleOn(R_STEAL))));
+  body.classList.toggle('nodash', !gkIn && !ruleOn(R_DASH));
+  body.classList.toggle('gk', gkIn);
+  $('bDash').querySelector('b').textContent = gkIn ? '🧤' : '💨';
+  $('bDash').querySelector('span').textContent = gkIn ? 'UÇ' : 'ÇALIM';
+}
+function stealOn() { if (!ruleOn(R_STEAL)) return false; let n = 0; for (const m of roster.values()) if (m.team < 2 && m.char !== KEEPER) n++; return n >= 4; }
 
 /* Fare: imlec yonune nisan, sol tik basili tut = guc, birak = sut */
 function pcMode(on) { if (body.classList.contains('pc') !== on) { body.classList.toggle('pc', on); if (!on) aim.on = false; } }
-const onField = e => inGame && !lobbyOpen && myTeam < 2 && !e.target.closest('button, #lobby, #menu');
+const onField = e => inGame && !lobbyOpen && myTeam < 2 && !e.target.closest('button, #lobby, #menu, #botWin');
 addEventListener('pointermove', e => {
   if (e.pointerType !== 'mouse') return;
   pcMode(true);
@@ -266,9 +301,9 @@ function updateAim() {
 
 // Bilgisayar: WASD / oklar, Bosluk = sut, Shift = sprint, E = top kap, Q = calim
 function onKey(e, down) {
-  if (!inGame || lobbyOpen) return;
+  if (!inGame || lobbyOpen || !$('botWin').hidden) return;
   pcMode(true);
-  if (e.code === 'KeyE') { if (down && !stealOn()) toast('Top kapma 2v2 ve üstünde açık', 1600); setTackle(down); return; }
+  if (e.code === 'KeyE') { if (down) stealHint(); setTackle(down); return; }
   if (e.code === 'KeyQ') { setDash(down); return; }
   if (e.code === 'Space') { e.preventDefault(); setKick(down); return; }
   if (e.key === 'Shift') { setSprint(down); return; }
@@ -886,10 +921,10 @@ function playEvent(e) {
   } else if (type === 7) {                          // faul: c=yapan d=yapilan, e[6] kart (1 sari, 2 mavi), e[7] penalti
     const p = roster.get(c), q = roster.get(d), pv = vis.get(c), qv = vis.get(d), blue = e[6] === 2;
     sfx.whistle(1, 0.55); sfx.ooh(); shake = Math.max(shake, 7); ring(a, b, 46, '#ffd23e'); dust(a, b, 0, 0, 14);
-    if (pv) { pv.slideT = 0.8; pv.card = 1.8; pv.blue = blue; }
+    if (pv) { pv.slideT = 0.8; pv.card = e[6] ? 1.8 : 0; pv.blue = blue; }
     if (qv) qv.slideT = 1.4;                         // faul yapilan yere duser
     showBig('FAUL!', e[7] ? 'PENALTI! ' + (q ? q.name : '') + ' kullanacak' : 'Arkadan kayma: ' + (p ? p.name : ''), '#e08a00', 'goal small foul', 1800);
-    showCard(p ? p.name : '', blue);
+    if (e[6]) showCard(p ? p.name : '', blue);
     if (blue && c === myId) bench = { left: 15, gone: false };
     if ((c === myId || d === myId) && navigator.vibrate) navigator.vibrate([60, 40, 60]);
   } else if (type === 8) {                          // penalti sonucu
@@ -930,7 +965,7 @@ function drawPlayer(p) {
 
   // Yari saydam siyah golge; ziplarken hafif kuculur
   ctx.fillStyle = 'rgba(0,0,0,.28)';
-  ctx.beginPath(); ctx.ellipse(X - v.dir * v.slide * 16, Y, 22 - hop * 3 + v.slide * 14, 9.5 - hop * 1.5, 0, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(X - v.dir * v.slide * 16, Y, 22 - hop * 3 + (v.slide + v.dive) * 14, 9.5 - hop * 1.5, 0, 0, TAU); ctx.fill();
 
   const spr = sprites[p.r.char] && sprites[p.r.char][p.r.team];
   if (!spr) {                                        // gorsel henuz inmediyse
@@ -947,10 +982,10 @@ function drawPlayer(p) {
   }
   const breath = (1 - run) * Math.sin(v.idle * 1.3) * 0.014;
   ctx.save();
-  ctx.translate(X, Y - hop * 5.5 - v.slide * 9);
+  ctx.translate(X - v.dir * v.dive * 26, Y - hop * 5.5 - v.slide * 9 - v.dive * 13 - v.air * 20);
   ctx.scale(v.dir * v.turn * U * (1 - hop * 0.045 + (run - hop) * 0.035), U * (1 + breath + hop * 0.06 - (run - hop) * 0.05));   // squash & stretch
-  ctx.rotate(Math.sin(v.phase) * 0.045 * run + (v.sprint ? 0.1 : 0.035) * run - kick * 0.14 - v.slide * 1.2 - v.wind * 0.11 + v.lean * 0.32 + (v.stun && v.slide < 0.3 ? Math.sin(v.idle * 9) * 0.09 : 0));
-  drawSprite(ctx, spr.s, spr.q, v, Math.max(kick, v.slide * 0.9) || -0.6 * v.wind * (1 - run * 0.6));
+  ctx.rotate(Math.sin(v.phase) * 0.045 * run + (v.sprint ? 0.1 : 0.035) * run - kick * 0.14 - v.slide * 1.2 - v.wind * 0.11 + v.lean * 0.32 + v.dive * 1.4 + (v.stun && v.slide < 0.3 && v.dive < 0.3 ? Math.sin(v.idle * 9) * 0.09 : 0));
+  drawSprite(ctx, spr.s, spr.q, v, Math.max(kick, v.slide * 0.9, v.dive * 0.5) || -0.6 * v.wind * (1 - run * 0.6));
   ctx.restore();
   if (v.card > 0) {                                  // basinin ustunde kart
     const u = Math.min(1, (1.8 - v.card) * 5), cy = Y - SPR_H - 26 - u * 8;
@@ -1159,6 +1194,14 @@ function drawSkids() {
   }
 }
 // Gorunmez bariyerin gostergesi: savunma tarafina dogru sonen parlak serit
+// Kaleci topu elinde tutarken ceza sahasinin cevresi parlar: rakip giremez
+var holdBy = null;
+function drawHoldBox(now) {
+  const t = holdBy.r.team, k = 0.75 + Math.sin(now / 180) * 0.25, x = t ? W - 210 : 0;
+  ctx.fillStyle = `rgba(127,233,255,${0.13 * k})`; ctx.fillRect(x, (H / 2 - 230) * T, 210, 460 * T);
+  ctx.strokeStyle = `rgba(214,250,255,${0.55 + 0.4 * k})`; ctx.lineWidth = 4.5; ctx.setLineDash([22, 12]); ctx.lineDashOffset = -now / 26;
+  ctx.strokeRect(x, (H / 2 - 230) * T, 210, 460 * T); ctx.setLineDash([]);
+}
 function drawWall(x, s, now) {
   const k = 0.75 + Math.sin(now / 180) * 0.25, g = ctx.createLinearGradient(x, 0, x + s * 60, 0);
   g.addColorStop(0, `rgba(127,233,255,${0.5 * k})`); g.addColorStop(1, 'rgba(127,233,255,0)');
@@ -1258,12 +1301,12 @@ function frame(now) {
   else trail.length = 0;
 
   ents.length = 0;
-  let me = null, v0 = null;                          // v0: alev alan oyuncu
+  let me = null, v0 = null; holdBy = null;                         // v0: alev alan oyuncu
   for (const p of view.ps) {
     p.r = p.r || roster.get(p.id);
     if (!p.r || p.r.team > 1) continue;
     let v = vis.get(p.id);
-    if (!v) vis.set(p.id, v = { x: p.x, y: p.y, a: p.a, phase: 0, run: 0, kick: 0, idle: rnd(0, 7), dust: 0, slide: 0, slideT: 0, skid: null, wind: 0, card: 0, blue: false, lean: 0, dash: false, fake: false, spin: 1, turn: 1, ghosts: [], ghostT: 0, stun: false, lock: false, dir: Math.cos(p.a) < 0 ? -1 : 1, sprint: false });
+    if (!v) vis.set(p.id, v = { x: p.x, y: p.y, a: p.a, phase: 0, run: 0, kick: 0, idle: rnd(0, 7), dust: 0, slide: 0, slideT: 0, dive: 0, air: 0, diveT: 0, dv: false, skid: null, wind: 0, card: 0, blue: false, lean: 0, dash: false, fake: false, spin: 1, turn: 1, ghosts: [], ghostT: 0, stun: false, lock: false, dir: Math.cos(p.a) < 0 ? -1 : 1, sprint: false });
     const mx = p.x - v.x, my = p.y - v.y, md = Math.hypot(mx, my), sp = md > 80 ? 0 : md / dt;
     v.x = p.x; v.y = p.y; v.a = p.a; v.idle += dt * 2; v.sprint = !!(p.st & 2); v.stun = !!(p.st & 32); v.lock = !!(p.st & 64);
     const ds = !!(p.st & 128);
@@ -1298,6 +1341,19 @@ function frame(now) {
     v.slide = lerp(v.slide, v.slideT > 0 ? 1 : 0, 1 - Math.exp(-(v.slideT > 0 ? 24 : 9) * dt));
     v.wind = lerp(v.wind, p.st & 8 ? 1 : 0, 1 - Math.exp(-(p.st & 8 ? 9 : 30) * dt));   // sut gerilmesi
     if (v.card > 0) v.card -= dt;
+    // Kalecinin ucarak kurtarisi: yatay sicrar, yere duser, kalkar
+    const dv = !!(p.st & 1024);
+    if (dv && !v.dv) {
+      sfx.dash(); v.diveT = 0.62; dust(p.x, p.y, Math.cos(p.a), Math.sin(p.a), 10); ring(p.x, p.y, 26);
+      if (p.id === myId) cool('bDash');
+    }
+    v.dv = dv;
+    if (v.diveT > 0) {
+      v.diveT -= dt; v.air = Math.max(0, Math.sin(Math.min(1, (0.62 - v.diveT) / 0.36) * Math.PI));
+      if (dv) dust(p.x, p.y, Math.cos(p.a), Math.sin(p.a), 1);
+    } else v.air = 0;
+    v.dive = lerp(v.dive, v.diveT > 0 ? 1 : 0, 1 - Math.exp(-(v.diveT > 0 ? 26 : 10) * dt));
+    if (p.st & 512) holdBy = p;
     v.run = lerp(v.run, clamp(sp / 190, 0, 1), 1 - Math.exp(-14 * dt));
     v.phase += Math.min(md, 30) * 0.062;
     const ca = Math.cos(p.a);
@@ -1318,6 +1374,9 @@ function frame(now) {
   }
   ambience(now);
   selfPos = me;
+  const mr = me && me.r;
+  gkIn = !!mr && mr.gk && Math.abs(me.x - (mr.team ? W : 0)) <= 210 && Math.abs(me.y - H / 2) <= 230;
+  btnState();
   if (me && me.v.lock !== locked) {                  // kilitliyken tuslar soluk
     locked = me.v.lock; body.classList.toggle('locked', locked);
     if (locked) { aim.held = false; endTap(); inp.kick = false; $('bKick').classList.remove('on'); sendInput(true); }
@@ -1363,6 +1422,7 @@ function frame(now) {
   }
 
   drawClouds(now); drawSkids();
+  if (holdBy) drawHoldBox(now);
   if (view.set && view.set[1] >= 0) drawWall(view.set[1], view.set[2], now);
   drawGoalBack(0); drawGoalBack(1);
   if (me) drawSelfRing(me);
@@ -1418,6 +1478,7 @@ const api3 = {
   get W() { return W; }, get H() { return H; }, get GY1() { return GY1; }, get GY2() { return GY2; },
   get myId() { return myId; }, get inGame() { return inGame; }, get trailT() { return trailT; },
   get shake() { return shake; }, get cheerT() { return cheerT; }, get fireId() { return fireId; }, get trailHot() { return trailHot; }, get rich() { return maxParts >= 200; }, tag, netAt, skids, SKID_LIFE, cloudPos, drawLight, GHOST_LIFE, flameCol,
+  get holdBy() { return holdBy; },
   view, ents, parts, trail, net, inp, aim, sprites, PENT, SEAM, GH, GD, TOPD, BR, CW, CH, AX, AY, U, FONT, CHARGE_MS,
   drawLines, drawSprite, paintBoard, shrink, ballMatrix: () => M,
   onLost() { set3D(false, false); toast('3D durdu, 2.5D görünüme geçildi', 3500, true); },
@@ -1482,7 +1543,8 @@ function hud() {                                     // DOM yalnizca deger degis
   }
   const who = view.set && roster.get(view.set[0]);
   const note = bench && bench.gone ? 'Mavi kart: ' + Math.ceil(bench.left) + ' sn kenardasın' : view.phase === WARM ? 'Isınma' : view.phase === KICKOFF ? 'Santra'
-    : view.phase === FREE_KICK ? 'Serbest vuruş: ' + (who ? who.name : '') : view.phase === PENALTY ? 'Penaltı: ' + view.timer + ' sn' : '';
+    : view.phase === FREE_KICK ? 'Serbest vuruş: ' + (who ? who.name : '') : view.phase === PENALTY ? 'Penaltı: ' + view.timer + ' sn'
+    : holdBy && holdBy.id === myId ? 'Top elinde: ŞUT ile at' : holdBy ? 'Top kalecide' : '';
   if (note !== lastNote) $('note').textContent = lastNote = note;
   if ((view.phase === COUNT || view.phase === PEN_SET) && view.timer !== lastCount && view.timer > 0) {
     lastCount = view.timer; showBig(String(view.timer), view.phase === PEN_SET && who ? 'Penaltı: ' + who.name : '', '#2f78ee', 'count', 1200); sfx.beep(view.timer === 1);
@@ -1519,7 +1581,7 @@ function toast(t, ms = 2200, imp = false) {           // imp: oda menusu acikken
 /* Giris ekrani */
 const store = { get: k => { try { return localStorage.getItem(k); } catch (_) { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch (_) {} } };
 let pick = 0;
-function setPick(t) { pick = t; document.querySelectorAll('.team').forEach((b, i) => b.setAttribute('aria-checked', String(i === t))); }
+function setPick(t) { pick = t; document.querySelectorAll('.team').forEach((b, i) => b.setAttribute('aria-checked', String(i === t))); if (typeof poll !== 'undefined') menuPos(); }
 document.querySelectorAll('.team').forEach((b, i) => b.addEventListener('click', () => setPick(i)));
 setPick(Math.random() < 0.5 ? 0 : 1);
 $('fName').value = store.get('hs_name') || '';
@@ -1574,7 +1636,8 @@ function openLobby(v) {
 function setTab(i) {
   tab = i;
   document.querySelectorAll('.tab').forEach((b, k) => b.setAttribute('aria-selected', String(k === i)));
-  $('pTeams').hidden = i !== 0; $('pSet').hidden = i !== 1;
+  $('pTeams').hidden = i !== 0; $('pSet').hidden = i !== 1; $('pRules').hidden = i !== 2;
+  renderLobby();
 }
 document.querySelectorAll('.tab').forEach((b, i) => b.addEventListener('click', () => setTab(i)));
 setTab(0);
@@ -1599,13 +1662,16 @@ function renderLobby() {
       nm.textContent = m.name;
       li.append(face(m), nm);
       if (m.yellow) { const k = document.createElement('i'); k.textContent = '🟨'; k.title = 'Sarı kart'; li.append(k); }
+      if (m.gk) { const k = document.createElement('i'); k.textContent = '🧤'; k.title = 'Kaleci'; li.append(k); }
       if (id === cfg.owner) { const k = document.createElement('i'); k.textContent = '👑'; k.title = 'Oda sahibi'; li.append(k); }
       if (id === myId) li.className = 'me';
       if (m.char !== KEEPER) n[t]++;
       ul.append(li);
     }
     $('n' + t).textContent = t < 2 ? n[t] + '/5' : n[t];
+    if (t < 2) renderDuo(t, n[t]);
     const b = $('t' + t);
+    b.hidden = t < 2 && cfg.mode === 1;
     b.disabled = myTeam === t || n[t] >= (t < 2 ? 5 : 10);
     b.textContent = myTeam === t ? (t < 2 ? 'Bu takımdasın' : 'İzliyorsun') : t < 2 ? 'Bu takıma geç' : 'İzleyici ol';
   }
@@ -1616,23 +1682,27 @@ function renderLobby() {
   $('minDn').disabled = !can || cfg.min <= 1; $('minUp').disabled = !can || cfg.min >= 15;
   $('goalDn').disabled = !can || cfg.goals <= 0; $('goalUp').disabled = !can || cfg.goals >= 20;
 
-  const bt = $('bots');                              // mac surerken de degistirilebilir
-  bt.disabled = !owner; bt.setAttribute('aria-checked', String(!!cfg.bots));
-  bt.querySelector('b').textContent = cfg.bots ? 'Açık' : 'Kapalı';
+  document.querySelectorAll('.mode').forEach((b, i) => { b.setAttribute('aria-checked', String(i === cfg.mode)); b.disabled = !can; });
+  RULES.forEach(([bit], i) => {                      // kurallar mac surerken de degistirilebilir
+    const b = $('pRules').children[i];
+    b.disabled = !owner; b.setAttribute('aria-checked', String(ruleOn(bit)));
+    b.classList.toggle('off', (bit === R_CARD || bit === R_PEN) && !ruleOn(R_FOUL));   // faul kapaliyken etkisiz
+    b.querySelector('b').textContent = ruleOn(bit) ? 'Açık' : 'Kapalı';
+  });
 
   const own = roster.get(cfg.owner), ready = n[0] > 0 && n[1] > 0, st = $('lStart');
   st.hidden = !owner; st.disabled = idle && !ready;
   st.textContent = idle ? 'Maçı Başlat' : 'Maçı Bitir';
   st.classList.toggle('stop', !idle);
   $('lClose').textContent = idle ? 'Isın' : 'Maça dön';
-  $('lInfo').textContent = !idle ? (owner ? 'Ayarları değiştirmek için önce maçı bitir.' : 'Maç sürüyor.')
+  $('lInfo').textContent = tab === 2 ? (owner ? 'Değişiklik anında herkeste geçerli olur.' : 'Kuralları oda sahibi değiştirir' + (own ? ': ' + own.name : '') + '.') : !idle ? (owner ? 'Ayarları değiştirmek için önce maçı bitir.' : 'Maç sürüyor.')
     : !ready ? 'Başlamak için iki takımda da en az bir kişi olmalı.'
     : owner ? SIZE_NAMES[cfg.size] + ' saha, ' + $('vMin').textContent + ', ' + $('vGoal').textContent + '. Hazırsınız.'
     : 'Maçı ' + (own ? own.name : 'oda sahibi') + ' başlatacak.';
 }
 for (const t of [0, 1, 2]) $('t' + t).addEventListener('click', () => socket.emit('t', t, ok => {
   if (!ok) return toast('Şu an o takıma geçemezsin', 2200, true);
-  if (joined) joined = [joined[0], t, joined[2], joined[3], joined[4]];   // kopup donunce ayni takim
+  if (joined) joined = [joined[0], t, joined[2], joined[3], joined[4], 0];   // kopup donunce ayni takim
 }));
 const sendCfg = (size, min, goals) => socket.emit('c', [size, min, goals]);
 document.querySelectorAll('.size').forEach((b, i) => b.addEventListener('click', () => sendCfg(i, cfg.min, cfg.goals)));
@@ -1640,7 +1710,78 @@ $('minDn').addEventListener('click', () => sendCfg(cfg.size, cfg.min - 1, cfg.go
 $('minUp').addEventListener('click', () => sendCfg(cfg.size, cfg.min + 1, cfg.goals));
 $('goalDn').addEventListener('click', () => sendCfg(cfg.size, cfg.min, cfg.goals - 1));
 $('goalUp').addEventListener('click', () => sendCfg(cfg.size, cfg.min, cfg.goals + 1));
-$('bots').addEventListener('click', () => socket.emit('b', cfg.bots ? 0 : 1));
+for (const [bit, name, sub] of RULES) {
+  const b = document.createElement('button'), s = document.createElement('span'), sm = document.createElement('small');
+  b.className = 'rule'; b.setAttribute('role', 'switch');
+  s.textContent = name; sm.textContent = sub; s.append(sm); b.append(s, document.createElement('b'));
+  b.addEventListener('click', () => socket.emit('rule', [bit, ruleOn(bit) ? 0 : 1]));
+  $('pRules').append(b);
+}
+document.querySelectorAll('.mode').forEach((b, i) => b.addEventListener('click', () => socket.emit('mode', i)));
+
+/* Mevki modu: takim ve mevki tek dokunusla secilir */
+const keeperOf = t => { for (const m of roster.values()) if (m.team === t && m.gk && m.char !== KEEPER) return m; return null; };
+function renderDuo(t, count) {
+  const box = $('d' + t), [f, g] = box.children, k = keeperOf(t), self = roster.get(myId), mine = self && self.team === t;
+  box.hidden = cfg.mode !== 1;
+  f.setAttribute('aria-checked', String(!!mine && !self.gk)); g.setAttribute('aria-checked', String(!!mine && self.gk));
+  f.disabled = !mine && count >= 5; g.disabled = (!!k && k !== self) || (!mine && count >= 5);
+}
+for (const t of [0, 1]) [...$('d' + t).children].forEach((b, pos) => b.addEventListener('click', () => {
+  const setPos = () => socket.emit('pos', pos, ok => {
+    if (!ok) return toast('Bu mevki şu an seçilemiyor', 2200, true);
+    if (joined) joined = [joined[0], t, joined[2], joined[3], joined[4], pos];
+  });
+  if (myTeam === t) setPos();
+  else socket.emit('t', t, ok => (ok ? setPos() : toast('Şu an o takıma geçemezsin', 2200, true)));
+}));
+// Giris ekrani: girilen oda mevki modundaysa mevki de sorulur
+var poll = null, pos = 0;                            // var: ilk setPick() bundan once calisir
+function menuPos() {
+  const box = $('mPos'), on = !!poll && poll[3] === 1 && pick < 2, taken = on && poll[4 + pick] === 1;
+  box.hidden = !on;
+  if (!on || taken) pos = 0;
+  [...box.children].forEach((b, i) => b.setAttribute('aria-checked', String(i === pos)));
+  box.children[1].disabled = !!taken;
+}
+[...$('mPos').children].forEach((b, i) => b.addEventListener('click', () => { pos = i; menuPos(); }));
+
+/* Bot yonetimi penceresi */
+function openBots(v) { $('botWin').hidden = !v; if (v) { if (inGame) releaseAll(); renderBots(); } }
+function botState(t) {                               // takimda su an bot var mi (giriste: secim)
+  if (!inGame) return wantBots[t] === 1;
+  for (const m of roster.values()) if (m.char === KEEPER && m.team === t) return true;
+  return false;
+}
+function renderBots() {
+  if ($('botWin').hidden) return;
+  const can = !inGame || cfg.owner === myId, set = inGame ? cfg.bot : wantBots, own = roster.get(cfg.owner);
+  for (const t of [0, 1]) {
+    const b = $('bw' + t), on = botState(t), k = inGame && keeperOf(t);
+    b.disabled = !can || !!k; b.classList.toggle('on', on);
+    b.children[0].textContent = (t ? 'Mavi' : 'Kırmızı') + ' Takıma Bot Kaleci ' + (on ? 'Çıkar' : 'Ekle');
+    b.children[1].textContent = k ? 'Kalede ' + k.name + ' var' : on ? (inGame ? 'Sahada' : 'Eklenecek') : set[t] < 0 ? 'Şu an yok (otomatik)' : 'Yok';
+  }
+  $('bwAuto').setAttribute('aria-pressed', String(set[0] < 0 && set[1] < 0));
+  $('bwAuto').disabled = $('bwClear').disabled = !can;
+  $('bwNote').textContent = !can ? 'Botları oda sahibi yönetir' + (own ? ': ' + own.name : '') + '.'
+    : inGame ? 'Değişiklik anında sahaya yansır.' : 'Seçimin, yeni bir oda açtığında uygulanır.';
+}
+function manageBots(d) {
+  if (inGame) return socket.emit('manageBots', d);
+  wantTouched = true;
+  if (d.clear) wantBots = [0, 0];
+  else if (d.auto) wantBots = [-1, -1];
+  else { wantBots = wantBots.map(v => Math.max(0, v)); wantBots[d.team] = d.on ? 1 : 0; }
+  renderBots();
+}
+for (const t of [0, 1]) $('bw' + t).addEventListener('click', () => manageBots({ team: t, on: !botState(t) }));
+$('bwAuto').addEventListener('click', () => manageBots({ auto: true }));
+$('bwClear').addEventListener('click', () => manageBots({ clear: true }));
+$('bwX').addEventListener('click', () => openBots(false));
+$('botWin').addEventListener('click', e => { if (e.target === $('botWin')) openBots(false); });
+for (const id of ['bBots', 'lBots', 'mBots']) $(id).addEventListener('click', () => openBots(true));
+$('bRules').addEventListener('click', () => { setTab(2); openLobby(true); });
 let sureT = 0;
 $('lStart').addEventListener('click', () => {
   if (!inMatch) return socket.emit('g');
@@ -1670,7 +1811,7 @@ $('card').addEventListener('submit', e => {
   const name = $('fName').value.trim();
   store.set('hs_name', name);
   audioOn(); goFull();
-  doJoin([name, pick, $('fRoom').value, charId, SESSION], false);
+  doJoin([name, pick, $('fRoom').value, charId, SESSION, pos], false);
   setTimeout(wake, 800);
 });
 

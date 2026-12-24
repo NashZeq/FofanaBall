@@ -28,6 +28,8 @@
   <div id="tl">
     <button id="bMenu" class="mini" aria-label="Oda menüsü">☰</button>
     <button id="bShare" class="mini" aria-label="Oda bağlantısını paylaş">🔗</button>
+    <button id="bBots" class="mini" aria-label="Bot yönetimi">🤖</button>
+    <button id="bRules" class="mini" aria-label="Kurallar">⚙️</button>
     <button id="bGfx" class="mini" aria-label="Grafik: 3D veya 2.5D">3D</button>
   </div>
   <div id="tr">
@@ -57,29 +59,35 @@
       <div class="tabs" role="tablist">
         <button class="tab" role="tab" aria-selected="true">Takımlar</button>
         <button class="tab" role="tab" aria-selected="false">Maç Ayarları</button>
+        <button class="tab" role="tab" aria-selected="false">Kurallar</button>
       </div>
+      <button id="lBots" class="ghost botbtn">🤖 Bot<span> Yönetimi</span></button>
       <button id="lLeave" class="ghost">Odadan Çık</button>
     </header>
     <div id="pTeams" class="sides">
-      <div class="side red"><h3>Kırmızı <small id="n0"></small></h3><ul id="l0"></ul><button id="t0"></button></div>
-      <div class="side blue"><h3>Mavi <small id="n1"></small></h3><ul id="l1"></ul><button id="t1"></button></div>
+      <div class="side red"><h3>Kırmızı <small id="n0"></small></h3><ul id="l0"></ul><div class="duo" id="d0"><button>Saha oyuncusu</button><button>🧤 Kaleci</button></div><button id="t0"></button></div>
+      <div class="side blue"><h3>Mavi <small id="n1"></small></h3><ul id="l1"></ul><div class="duo" id="d1"><button>Saha oyuncusu</button><button>🧤 Kaleci</button></div><button id="t1"></button></div>
       <div class="side spec"><h3>İzleyici <small id="n2"></small></h3><ul id="l2"></ul><button id="t2"></button></div>
     </div>
     <div id="pSet" class="sets" hidden>
       <div class="set">
-        <span class="lbl">Saha boyutu</span>
+        <span class="lbl">Saha boyutu ve oyun modu</span>
         <div class="sizes" role="radiogroup" aria-label="Saha boyutu">
           <button class="size" role="radio"><i style="width:30px;height:18px"></i><b>Küçük</b><small>1v1, 2v2</small></button>
           <button class="size" role="radio"><i style="width:42px;height:24px"></i><b>Orta</b><small>3v3</small></button>
           <button class="size" role="radio"><i style="width:54px;height:30px"></i><b>Büyük</b><small>4v4, 5v5</small></button>
         </div>
-        <button id="bots" role="switch" aria-checked="false"><span>Takımlara bot kaleci ekle</span><b>Kapalı</b></button>
+        <div class="modes" role="radiogroup" aria-label="Oyun modu">
+          <button class="mode" role="radio">Serbest</button>
+          <button class="mode" role="radio">🧤 Mevki Modu</button>
+        </div>
       </div>
       <div class="set steps">
         <div><span class="lbl">Maç süresi</span><div class="step"><button id="minDn" aria-label="Süreyi azalt">−</button><output id="vMin"></output><button id="minUp" aria-label="Süreyi artır">+</button></div></div>
         <div><span class="lbl">Kaç golde biter</span><div class="step"><button id="goalDn" aria-label="Golü azalt">−</button><output id="vGoal"></output><button id="goalUp" aria-label="Golü artır">+</button></div></div>
       </div>
     </div>
+    <div id="pRules" class="rules" hidden></div>
     <footer>
       <p id="lInfo"></p>
       <button id="lClose" class="ghost"></button>
@@ -88,12 +96,24 @@
   </div>
 </section>
 
+<!-- Bot yonetimi: giris ekrani, oda menusu ve oyun icinden acilir -->
+<section id="botWin" aria-label="Bot yönetimi" hidden>
+  <div class="win">
+    <header><h2>🤖 Bot Yönetimi</h2><button id="bwX" class="ghost" aria-label="Kapat">Kapat</button></header>
+    <button id="bw0" class="bw red"><b></b><small></small></button>
+    <button id="bw1" class="bw blue"><b></b><small></small></button>
+    <div class="row"><button id="bwAuto" class="ghost" aria-pressed="false">Otomatik (eksik takıma)</button><button id="bwClear" class="ghost">Tüm Botları Temizle</button></div>
+    <p id="bwNote"></p>
+  </div>
+</section>
+
 <!-- Giris ekrani -->
 <main id="menu">
   <form id="card" autocomplete="off">
     <header>
       <h1>Halı Saha</h1>
-      <p>Kaybeden çay ısmarlar.</p>
+      <p><span>Kaybeden çay ısmarlar. </span><small>Sürüm 2.0</small></p>
+      <button type="button" id="mBots">🤖 Bot Yönetimi</button>
       <button type="button" id="gfx">Grafik: 3D</button>
     </header>
     <div class="cols">
@@ -118,6 +138,7 @@
           <button type="button" role="radio" data-t="1" class="team blue"><b>Mavi</b><small>0/5</small></button>
           <button type="button" role="radio" data-t="2" class="team spec"><b>İzleyici</b><small>0</small></button>
         </div>
+        <div id="mPos" class="duo" role="radiogroup" aria-label="Mevkin" hidden><button type="button" role="radio">Saha oyuncusu</button><button type="button" role="radio">🧤 Kaleci</button></div>
         <button id="go" type="submit">Oyuna Gir</button>
       </div>
     </div>

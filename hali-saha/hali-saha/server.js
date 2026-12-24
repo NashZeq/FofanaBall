@@ -12,7 +12,8 @@ const PORT = process.env.PORT || 3000;
 
 const app = express();
 app.disable('x-powered-by');
-app.get('/healthz', (_req, res) => res.type('text').send('ok'));
+const VERSION = require('./package.json').version;
+app.get('/healthz', (_req, res) => res.type('text').send('ok ' + VERSION));
 app.use(express.static(path.join(__dirname, 'public')));
 
 const server = http.createServer(app);
@@ -66,9 +67,14 @@ const EV_KICK = 1, EV_BOUNCE = 2, EV_GOAL = 3, EV_WHISTLE = 4, EV_END = 5, EV_ST
 // characterId: 0 Thanos, 1 Baristo, 2 Ozi, 3 Usman, 4 Sercu, 5 Misafir, 6 bot kaleci
 const GUEST = 5, KEEPER = 6;
 const KEEPER_HOLD = 5;        // kaleci topu en fazla bu kadar saniye tutar
-const KEEPER_ZONE = 260;      // topu almak icin kaleden bu kadar uzaklasabilir
+const KEEPER_ZONE = 200;      // topu almak icin kaleden bu kadar uzaklasabilir
 const KEEPER_REACH = 58;      // eliyle uzanabildigi top yuksekligi
 const CATCH_SPEED = 640;      // bundan sert sutlari tutamaz, celer
+// Mevki modundaki gercek kaleci
+const GK_HOLD = 6, DIVE_TIME = 0.34, DIVE_SPEED = 600, DIVE_REACH = PR + BR + 30, DIVE_STUN = 0.35;
+const EJECT = 640;            // kaleci topu tutunca rakiplerin ceza sahasindan itilme hizi
+// Oda kurallari (bit maskesi; game.js ile ayni sira)
+const R_CARD = 1, R_FOUL = 2, R_PEN = 4, R_STEAL = 8, R_DASH = 16, R_FIRE = 32, R_COUNT = 64, R_ALL = 127;
 // Kirmizi (sol) takima gore santra dizilisi; mavi icin aynalanir
 // (saha genisligi/yuksekligine oran)
 const SLOTS = [[0.395, 0.5], [0.307, 0.29], [0.307, 0.71], [0.136, 0.5], [0.386, 0.16]];
@@ -97,11 +103,14 @@ class Room {
     this.bounceCd = 0;
     this.queue = [];                // bu adimin olaylari
     this.keepers = [null, null];    // takim basina en fazla 1 bot kaleci
-    this.bots = false;              // oda ayari: iki takima da bot kaleci
+    this.botSet = [-1, -1];         // bot yonetimi: -1 otomatik (eksik takima), 0 yok, 1 var
+    this.rules = R_ALL;
+    this.mode = 0;                  // 0 serbest, 1 mevki modu
     this.streakId = 0; this.streak = 0;   // ust uste gol serisi
     this.bench = [];                // mavi kartli oyuncular
     this.set = null;                // duran top: { taker, def, s, line, x, y, keeper }
     this.next = null; this.freeze = 0;
+    this.holder = null;             // topu elinde tutan kaleci
     this.ball = { x: this.f.W / 2, y: this.f.H / 2, z: 0, vx: 0, vy: 0, vz: 0 };
   }
 
@@ -111,6 +120,38 @@ class Room {
     this.f = { W, H, GY1: H / 2 - GOAL_HALF, GY2: H / 2 + GOAL_HALF };
   }
   get idle() { return this.phase === WARM || (this.phase === GOAL && this.warmGoal); }   // mac oynanmiyor
+  rule(bit) { return (this.rules & bit) !== 0; }
+  setRule(bit, on) {
+    this.rules = on ? this.rules | bit : this.rules & ~bit;
+    if (!on && bit === R_CARD) {                     // kartlar silinir, cezalilar doner
+      for (const p of this.bench) p.out = 0.01;
+      for (const m of this.members.values()) { m.yellow = 0; m.toBench = false; }
+    }
+    this.roster();
+  }
+
+  // Kaleci mi? (bot ya da mevki modunda kaleci secen oyuncu)
+  isGK(p) { return p.bot || (this.mode === 1 && p.pos === 1); }
+  inBox(p) { return Math.abs(p.x - (p.team ? this.f.W : 0)) <= BOX_DEPTH && Math.abs(p.y - this.f.H / 2) <= BOX_HALF; }
+  humanGK(team) {
+    if (this.mode === 1) for (const m of this.members.values()) if (m.team === team && m.pos === 1) return m;
+    return null;
+  }
+  setPos(m, pos) {
+    if (this.mode !== 1 || m.team > 1 || m.out > 0 || (pos === 1 && this.humanGK(m.team))) return false;
+    if (m.pos === pos) return true;
+    m.pos = pos; m.holdT = 0;
+    this.syncKeeper();
+    if (pos && this.idle && this.players.includes(m)) this.place(m, 0);
+    this.roster();
+    return true;
+  }
+  setMode(mode) {
+    this.mode = mode;
+    for (const m of this.members.values()) { m.pos = 0; m.holdT = 0; }
+    this.syncKeeper(); this.roster();
+  }
+
   canAct(p) {
     return this.phase === PLAY || this.phase === WARM || this.phase === KICKOFF ||
       (this.phase === PENALTY && (this.lastTouch || p === this.set.taker));
@@ -141,7 +182,7 @@ class Room {
     const i = this.players.indexOf(m);
     if (i >= 0) this.players.splice(i, 1);
     this.forget(m);
-    m.yellow = 0;
+    m.yellow = m.pos = m.holdT = m.diveT = 0;
     m.team = team; m.ix = m.iy = 0; m.holding = m.sprint = false;
     if (team < 2) {
       this.players.push(m);
@@ -160,7 +201,7 @@ class Room {
     if (this.streakId === m.id) this.streakId = this.streak = 0;
     for (const k of this.keepers) if (k && k.passTo === m) k.passTo = null;
   }
-  get fireId() { return this.streak >= FIRE_GOALS ? this.streakId : 0; }
+  get fireId() { return this.rule(R_FIRE) && this.streak >= FIRE_GOALS ? this.streakId : 0; }
 
   count(team) {
     let n = 0;
@@ -179,7 +220,8 @@ class Room {
       dashing: false, dashT: 0, dashCd: 0, dx: 0, dy: 0, carry: false, aim: null,
       dashSp: 0, fakeT: 0, fakeCd: 0, stopT: 0, tap: false, guard: false,
       yellow: 0, out: 0, toBench: false,             // kartlar
-      holdT: 0, passTo: null, passT: 0              // yalnizca kaleci kullanir
+      holdT: 0, diveT: 0, pos: 0,                    // kaleci: elde tutma, ucma, mevki
+      passTo: null, passT: 0
     };
   }
 
@@ -207,11 +249,12 @@ class Room {
     if (this.members.size) { this.syncKeeper(); this.roster(); }
   }
 
-  // Oda ayari aciksa iki takima da, degilse yalnizca eksik takima 1 bot kaleci
+  // Bot yonetimindeki secim gecerlidir; otomatikte yalnizca eksik takima gelir.
+  // Takimin gercek kalecisi varsa bot girmez.
   syncKeeper() {
     const r = this.count(0), b = this.count(1);
     for (let t = 0; t < 2; t++) {
-      const want = this.bots || (t ? b < r : r < b), k = this.keepers[t];
+      const want = !this.humanGK(t) && (this.botSet[t] < 0 ? (t ? b < r : r < b) : this.botSet[t] === 1), k = this.keepers[t];
       if (!!k === want) continue;
       if (k) {
         this.players.splice(this.players.indexOf(k), 1);
@@ -228,22 +271,22 @@ class Room {
   roster() {
     const list = [];
     for (const k of this.keepers) if (k) list.push([k.id, '', k.team, KEEPER]);
-    for (const m of this.members.values()) list.push([m.id, m.name, m.team, m.characterId, m.yellow]);
-    io.to(this.ch).emit('r', list, [this.size, this.minutes, this.goals, this.owner ? this.owner.id : 0, this.bots ? 1 : 0]);
+    for (const m of this.members.values()) list.push([m.id, m.name, m.team, m.characterId, m.yellow, this.isGK(m) ? 1 : 0]);
+    io.to(this.ch).emit('r', list, [this.size, this.minutes, this.goals, this.owner ? this.owner.id : 0, this.rules, this.mode, this.botSet[0], this.botSet[1]]);
   }
 
   event(...args) { this.queue.push([this.tick, ...args]); }
 
   place(p, slot) {
-    const { W, H } = this.f, s = SLOTS[slot % SLOTS.length];
-    let x = p.bot ? 48 : s[0] * W;
+    const { W, H } = this.f, s = SLOTS[slot % SLOTS.length], g = this.isGK(p);
+    let x = g ? 48 : s[0] * W;
     // Santrayi kullanan takimin ilk oyuncusu topun hemen yaninda baslar
-    if (slot === 0 && !p.bot && this.kickTeam === p.team && this.phase !== WARM) x = W / 2 - 60;
+    if (slot === 0 && !g && this.kickTeam === p.team && this.phase !== WARM) x = W / 2 - 60;
     p.x = p.team === 0 ? x : W - x;
-    p.y = p.bot ? H / 2 : s[1] * H;
+    p.y = g ? H / 2 : s[1] * H;
     p.vx = p.vy = 0;
     p.a = p.team === 0 ? 0 : Math.PI;
-    p.charge = p.kickBuf = p.noDribble = p.holdT = p.passT = p.tackleT = p.tackleCd = p.stun = p.robT = p.lockT = p.dashT = p.dashCd = p.fakeT = p.fakeCd = p.stopT = 0;
+    p.charge = p.kickBuf = p.noDribble = p.holdT = p.passT = p.tackleT = p.tackleCd = p.stun = p.robT = p.lockT = p.dashT = p.dashCd = p.fakeT = p.fakeCd = p.stopT = p.diveT = 0;
     p.carry = false; p.aim = null;
     p.passTo = null;
   }
@@ -257,7 +300,7 @@ class Room {
 
   lineUp() {
     const n = [0, 0];
-    for (const p of this.players) this.place(p, p.bot ? 0 : n[p.team]++);
+    for (const p of this.players) this.place(p, this.isGK(p) ? 0 : n[p.team]++);
     this.resetBall();
   }
 
@@ -275,6 +318,7 @@ class Room {
   // Santra: herkes dizilir, 3 saniye kilitli bekler
   countdown() {
     this.set = null;
+    if (!this.rule(R_COUNT)) return this.kickoff();  // kural kapali: beklemeden santra
     this.phase = COUNT;
     this.timer = COUNTDOWN;
     this.lineUp();
@@ -347,6 +391,7 @@ class Room {
 
     if (this.bounceCd > 0) this.bounceCd -= DT;
     for (const k of this.keepers) if (k) this.keeperThink(k);
+    for (const p of this.players) if (!p.bot && p.holdT > 0 && (p.holdT -= DT) <= 0) this.keeperPass(p, null);
     this.markGuards();
     for (let i = 0; i < SUB; i++) this.physics(SDT);
     // Once konum paketi: olay once giderse soket mesgul gorunur ve volatile paket atlanir
@@ -391,6 +436,7 @@ class Room {
       if (d > 2 * PR + 8 || d < 1e-3) continue;
       const fx = Math.cos(e.a), fy = Math.sin(e.a);
       if ((dx * fx + dy * fy) / d > BEHIND || p.tx * fx + p.ty * fy < 0.3) continue;   // onden / yandan: temiz
+      if (!this.rule(R_FOUL)) { this.trySteal(p, true); return true; }   // faul kapali: arkadan da kapilir
       p.tackleT = 0; p.stun = 0.6; p.vx *= 0.3; p.vy *= 0.3;
       if (this.phase === PLAY) this.foul(p, e);      // isinmada kart yok
       return true;
@@ -400,10 +446,12 @@ class Room {
 
   foul(p, e) {
     const { W, H } = this.f, gx = p.team ? W : 0;    // faul yapanin kalesi
-    const pen = Math.abs(e.x - gx) < BOX_DEPTH && Math.abs(e.y - H / 2) < BOX_HALF;
-    const blue = ++p.yellow >= 2;
+    const pen = this.rule(R_PEN) && Math.abs(e.x - gx) < BOX_DEPTH && Math.abs(e.y - H / 2) < BOX_HALF;
+    const card = this.rule(R_CARD);
+    if (card) p.yellow++;
+    const blue = p.yellow >= 2;
     if (blue) { p.yellow = 0; p.toBench = true; }
-    this.event(EV_FOUL, Math.round(e.x), Math.round(e.y), p.id, e.id, blue ? 2 : 1, pen ? 1 : 0);
+    this.event(EV_FOUL, Math.round(e.x), Math.round(e.y), p.id, e.id, card ? (blue ? 2 : 1) : 0, pen ? 1 : 0);
     this.roster();
     const x = e.x, y = e.y, def = p.team;
     this.halt(FOUL_STOP, () => (pen ? this.setPenalty(e, def) : this.setFreeKick(e, def, x, y)));
@@ -426,6 +474,7 @@ class Room {
   setFreeKick(e, def, x, y) {
     const { W, H } = this.f, s = def ? 1 : -1, t = this.pickTaker(e, 1 - def, x, y);
     if (!t) return this.countdown();
+    if (Math.abs(x - (s > 0 ? W : 0)) < BOX_DEPTH && Math.abs(y - H / 2) < BOX_HALF) x = s > 0 ? W - BOX_DEPTH - 8 : BOX_DEPTH + 8;   // penalti kapaliyken cizgiye cekilir
     x = clamp(x, 60, W - 60); y = clamp(y, 40, H - 40);
     const line = s > 0 ? Math.min(x + WALL_GAP, W - 130) : Math.max(x - WALL_GAP, 130);
     this.set = { taker: t, def, s, line, x, y };
@@ -446,7 +495,8 @@ class Room {
   setPenalty(e, def) {
     const { W, H } = this.f, s = def ? 1 : -1, t = this.pickTaker(e, 1 - def, W / 2, H / 2), gx = s > 0 ? W : 0;
     if (!t) return this.countdown();
-    let k = this.keepers[def], bd = 1e9;             // bot yoksa kaleye en yakin savunmaci
+    const hg = this.humanGK(def);
+    let k = hg && this.players.includes(hg) ? hg : this.keepers[def], bd = 1e9;   // kaleci yoksa kaleye en yakin savunmaci
     if (!k) for (const p of this.players) if (p.team === def) { const d = Math.hypot(p.x - gx, p.y - H / 2); if (d < bd) { bd = d; k = p; } }
     this.set = { taker: t, def, s, line: W / 2, x: W / 2, y: H / 2, keeper: k };
     this.phase = PEN_SET; this.timer = COUNTDOWN;
@@ -533,6 +583,8 @@ class Room {
         const d = Math.hypot(p.x - gx, p.y - H / 2);
         if (d < bd) { bd = d; best = p; }
       }
+      const hg = this.humanGK(t);
+      if (hg && this.players.includes(hg) && this.inBox(hg)) best = hg;   // mevki modunda avantaj kalecinindir
       if (best) best.guard = true;
     }
   }
@@ -579,6 +631,35 @@ class Room {
     this.event(EV_KICK, Math.round(b.x), Math.round(b.y), 35, k.id);
   }
 
+  // Gercek kaleci: sut tusuyla elden pas (kisa) ya da degaj (guclu, havadan)
+  keeperThrow(k) {
+    const { W, H } = this.f, b = this.ball, pow = k.kickPow, s = k.team ? -1 : 1;
+    let nx = k.aim ? k.aim[0] : Math.cos(k.a), ny = k.aim ? k.aim[1] : Math.sin(k.a);
+    if (nx * s < 0.1) { nx = 0.1 * s; const l = Math.hypot(nx, ny); nx /= l; ny /= l; }   // kendi kalesine atamaz
+    const sp = 460 + pow * 560;
+    b.x = clamp(k.x + nx * (PR + BR + 2), BR, W - BR); b.y = clamp(k.y + ny * (PR + BR + 2), BR, H - BR);
+    b.z = 20; b.vx = nx * sp; b.vy = ny * sp; b.vz = pow > 0.25 ? 170 + pow * 230 : 40;
+    k.a = Math.atan2(ny, nx); k.aim = null;
+    k.holdT = k.kickBuf = 0; k.kickAnim = 0.18; k.kickCd = 0.25; k.noDribble = 0.9;
+    this.lastTouch = k;
+    this.event(EV_KICK, Math.round(b.x), Math.round(b.y), Math.round(pow * 100), k.id);
+  }
+
+  // Ucarak kurtaris: cubuk yonune, birakiliysa topa dogru
+  dive(p) {
+    if (p.holdT > 0) return;
+    const m = Math.hypot(p.ix, p.iy), b = this.ball, bx = b.x - p.x, by = b.y - p.y, d = Math.hypot(bx, by) || 1;
+    p.dx = m > 0.12 ? p.ix / m : bx / d; p.dy = m > 0.12 ? p.iy / m : by / d;
+    p.dashT = p.diveT = DIVE_TIME; p.dashSp = DIVE_SPEED; p.dashCd = DASH_CD;
+    // Top kaleye geliyorsa ve dogru yone atladiysa, gececegi noktayi asmaz
+    const vx = p.team ? b.vx : -b.vx, gap = p.team ? p.x - b.x : b.x - p.x;
+    if (vx > 150 && gap > 0 && gap / vx < 1) {
+      const hy = b.y + b.vy * gap / vx - p.y;
+      if (hy * p.dy > 0 && Math.abs(p.dy) > 0.5) p.dashSp = clamp(Math.abs(hy) / DIVE_TIME, 150, DIVE_SPEED);
+    }
+    p.carry = p.holding = false; p.kickBuf = 0;
+  }
+
   /* ------------------------------------------------------------- Fizik */
   physics(dt) {
     const ps = this.players, b = this.ball, { H } = this.f;
@@ -587,6 +668,7 @@ class Room {
       (this.phase === FREE_KICK && this.freeze > 0);
     // Penalti: penaltici topa dokunana kadar digerleri orta cizgide kilitli
     const wait = this.phase === PENALTY && !this.lastTouch ? this.set : null;
+    this.holder = ps.find(p => p.holdT > 0) || null;
 
     for (const p of ps) this.movePlayer(p, dt, frozen || (wait && p !== wait.taker && p !== wait.keeper));
 
@@ -616,13 +698,13 @@ class Room {
 
     // Dribling yardimi: topa en yakin oyuncu topu onunde tutar.
     // Ikinci oyuncu da neredeyse ayni mesafedeyse top sahipsizdir (ikili mucadele).
-    const gk = this.keepers.find(k => k && k.holdT > 0);
+    const gk = this.holder;
     if (gk && !frozen && !inNet) {
-      // Top kalecinin elinde: onunde sabit, rakip mudahale edemez
-      const s = gk.team === 0 ? 1 : -1;
-      b.x = gk.x + s * (PR + BR); b.y = clamp(gk.y, BR, H - BR);
-      b.z = b.vx = b.vy = b.vz = 0;
-      gk.a = s > 0 ? 0 : Math.PI;
+      // Top kalecinin elinde: rakip mudahale edemez, ceza sahasina giremez (boundPlayer)
+      if (gk.bot) gk.a = gk.team === 0 ? 0 : Math.PI;
+      else if (gk.kickBuf > 0) { this.keeperThrow(gk); return; }
+      b.x = clamp(gk.x + Math.cos(gk.a) * 24, BR, this.f.W - BR); b.y = clamp(gk.y + Math.sin(gk.a) * 24, BR, H - BR);
+      b.z = 24; b.vx = b.vy = b.vz = 0;
       return;
     }
 
@@ -676,6 +758,7 @@ class Room {
     if (p.robT > 0) p.robT -= dt;
     if (p.lockT > 0) p.lockT -= dt;
     if (p.dashCd > 0) p.dashCd -= dt;
+    if (p.diveT > 0 && (p.diveT -= dt) <= 0) p.stun = Math.max(p.stun, DIVE_STUN);   // yerden kalkma
     if (p.fakeCd > 0) p.fakeCd -= dt;
     if (p.fakeT > 0) p.fakeT -= dt;
     p.sprinting = p.stun <= 0 && p.sprint && moving && !p.tired && !frozen;
@@ -687,7 +770,7 @@ class Room {
       if (p.stamina > 22) p.tired = false;
     }
 
-    const top = (p.sprinting ? SPRINT : WALK) * (p.holding ? 0.85 : 1) * (p.stun > 0 ? 0.4 : 1);
+    const top = (p.sprinting ? SPRINT : WALK) * (p.holding ? 0.85 : 1) * (p.holdT > 0 ? 0.8 : 1) * (p.stun > 0 ? 0.4 : 1);
     const k = Math.min(1, ACCEL * dt);
     p.vx += ((moving ? ix * top : 0) - p.vx) * k;
     p.vy += ((moving ? iy * top : 0) - p.vy) * k;
@@ -726,6 +809,8 @@ class Room {
   dash(p) {
     if (p.dashCd > 0 || p.tackleT > 0 || p.stun > 0 || p.lockT > 0) return;
     if (!this.canAct(p)) return;
+    if (this.isGK(p) && this.inBox(p)) return this.dive(p);
+    if (!this.rule(R_DASH)) return;
     const m = Math.hypot(p.ix, p.iy), b = this.ball;
     p.dx = m > 0.12 ? p.ix / m : Math.cos(p.a);
     p.dy = m > 0.12 ? p.iy / m : Math.sin(p.a);
@@ -758,7 +843,8 @@ class Room {
 
   // Kapma tusu: top yakindaysa ona, degilse baktigi yone atilir
   tackle(p) {
-    if (!this.stealOn || p.lockT > 0 || p.dashT > 0 || p.tackleCd > 0 || p.tackleT > 0 || p.stun > 0 || p.stamina < 8) return;
+    if (!this.rule(R_STEAL) || (!this.stealOn && !(this.isGK(p) && this.inBox(p)))) return;   // kaleci kendi sahasinda hep kapabilir
+    if (p.holdT > 0 || p.lockT > 0 || p.dashT > 0 || p.tackleCd > 0 || p.tackleT > 0 || p.stun > 0 || p.stamina < 8) return;
     if (this.phase !== PLAY && this.phase !== WARM && this.phase !== KICKOFF) return;
     const b = this.ball, dx = b.x - p.x, dy = b.y - p.y, d = Math.hypot(dx, dy);
     if (d < PR + BR + 14 && this.lastTouch === p) return;   // top zaten sende
@@ -770,9 +856,9 @@ class Room {
   }
 
   // Atilma sirasinda topa degerse rakipten alir
-  trySteal(p) {
-    const b = this.ball;
-    if (b.z > HEAD_H || Math.hypot(b.x - p.x, b.y - p.y) > TACKLE_REACH) return;
+  trySteal(p, force) {
+    const b = this.ball, reach = TACKLE_REACH + (this.isGK(p) && this.inBox(p) ? 16 : 0);
+    if (b.z > HEAD_H || (!force && Math.hypot(b.x - p.x, b.y - p.y) > reach)) return;
     let victim = null, mate = false;
     for (const e of this.players) {
       if (e === p) continue;
@@ -806,8 +892,22 @@ class Room {
   boundPlayer(p) {
     const { W, H, GY1, GY2 } = this.f;
     p.x = clamp(p.x, -OUT, W + OUT);
-    if (p.bot) p.x = p.team === 0 ? clamp(p.x, PR, KEEPER_ZONE + 40) : clamp(p.x, W - KEEPER_ZONE - 40, W - PR);   // yari sahaya hic yaklasmaz
     p.y = clamp(p.y, -OUT, H + OUT);
+    if (p.bot || p.holdT > 0) {                      // bot ve topu elinde tutan kaleci ceza sahasindan cikmaz
+      p.x = p.team === 0 ? clamp(p.x, PR, BOX_DEPTH - 6) : clamp(p.x, W - BOX_DEPTH + 6, W - PR);
+      p.y = clamp(p.y, H / 2 - BOX_HALF + 6, H / 2 + BOX_HALF - 6);
+    }
+    const hd = this.holder;                          // kaleci topu tuttu: rakipler disari itilir, giremez
+    if (hd && hd.holdT > 0 && p.team !== hd.team) {
+      const s = hd.team ? -1 : 1, gx = hd.team ? W : 0, step = EJECT * SDT;
+      const front = BOX_DEPTH + PR - (p.x - gx) * s, side = BOX_HALF + PR - Math.abs(p.y - H / 2);
+      if (front > 0 && side > 0) {
+        if (front <= side) p.x += s * Math.min(front, step);
+        else p.y += (p.y < H / 2 ? -1 : 1) * Math.min(side, step);
+      }
+      const dx = p.x - hd.x, dy = p.y - hd.y, d = Math.hypot(dx, dy);   // elden atisin onu acik kalsin
+      if (d < 95 && d > 1e-3) { const q = Math.min(95 - d, step); p.x += dx / d * q; p.y += dy / d * q; }
+    }
 
     // Kale direkleri
     for (let s = 0; s < 2; s++) {
@@ -851,7 +951,8 @@ class Room {
 
   playerBall(p, dt, frozen) {
     const b = this.ball;
-    if (p.robT > 0 || b.z > (p.bot ? KEEPER_REACH : HEAD_H)) return;   // topu yeni kaptirana carpmaz
+    const gk = this.isGK(p) && this.inBox(p), dive = gk && p.diveT > 0;
+    if (p.robT > 0 || b.z > (dive ? 76 : gk ? KEEPER_REACH : HEAD_H)) return;   // topu yeni kaptirana carpmaz
     let dx = b.x - p.x, dy = b.y - p.y;
     let d = Math.hypot(dx, dy);
 
@@ -876,7 +977,7 @@ class Room {
     }
 
     // Gecici kaleci (gercek oyuncu): hizli gelen topu daha genis alanda karsilar ve yumusatir
-    if (p.guard && !p.bot && !frozen && p.noDribble <= 0 && p.stun <= 0 && d < GUARD_REACH) {
+    if (p.guard && !gk && !frozen && p.noDribble <= 0 && p.stun <= 0 && d < GUARD_REACH) {
       const rx = b.vx - p.vx, ry = b.vy - p.vy, rs = Math.hypot(rx, ry);
       if (rs > 300 && rx * dx + ry * dy < 0) {
         b.vx = p.vx + rx * 0.2; b.vy = p.vy + ry * 0.2; b.vz = Math.min(0, b.vz);
@@ -887,12 +988,23 @@ class Room {
       }
     }
 
-    // Kaleci: cok sert olmayan topu yakalar
-    if (p.bot && !frozen && p.noDribble <= 0 && d < (p.guard ? GUARD_REACH : PR + BR + 5) &&
-        Math.hypot(b.vx - p.vx, b.vy - p.vy) < (p.guard ? CATCH_SPEED + 80 : CATCH_SPEED)) {
-      p.holdT = KEEPER_HOLD; p.vx = p.vy = 0;
-      this.lastTouch = p;
-      return;
+    // Kaleci: cok sert olmayan topu eliyle yakalar; ucarken daha genis alan ve daha sert sut
+    if (gk && !frozen && p.noDribble <= 0 && (dive || p.stun <= 0) && d < (dive ? DIVE_REACH : p.guard ? GUARD_REACH : PR + BR + 5)) {
+      const sp = Math.hypot(b.vx, b.vy), t = this.lastTouch;
+      const mate = t && t !== p && t.team === p.team && this.hasBall(t);   // arkadasinin ayagindaki topu almaz
+      if (!mate && sp < CATCH_SPEED + (dive ? 160 : p.guard ? 80 : 0)) {
+        p.holdT = p.bot ? KEEPER_HOLD : GK_HOLD; p.vx = p.vy = 0; p.kickBuf = 0; p.holding = false;
+        if (dive) { p.dashT = p.diveT = 0; p.stun = 0.2; }
+        this.lastTouch = p;
+        return;
+      }
+      if (!mate && dive) {                           // yakalayamadi: yumruklar
+        const s = p.team ? -1 : 1;
+        b.vx = s * Math.max(170, Math.abs(b.vx) * 0.35); b.vy = b.vy * 0.4 + (dy >= 0 ? 170 : -170); b.vz = 150;
+        p.noDribble = 0.25;
+        this.bounce(sp);
+        return;
+      }
     }
 
     const min = PR + BR;
@@ -1012,7 +1124,8 @@ class Room {
       const st = (Math.hypot(p.vx, p.vy) > 18 ? 1 : 0) | (p.sprinting ? 2 : 0) |
                  (p.kickAnim > 0 ? 4 : 0) | (p.holding ? 8 : 0) |
                  (p.tackleT > 0 ? 16 : 0) | (p.stun > 0 ? 32 : 0) |
-                 (p.lockT > 0 ? 64 : 0) | (p.dashT > 0 && p.fakeT <= 0 ? 128 : 0) |
+                 (p.lockT > 0 ? 64 : 0) | (p.dashT > 0 && p.fakeT <= 0 && p.diveT <= 0 ? 128 : 0) |
+                 (p.holdT > 0 ? 512 : 0) | (p.diveT > 0 ? 1024 : 0) |
                  (p.fakeT > 0 ? 256 : 0);
       ps.push([p.id, Math.round(p.x), Math.round(p.y), Math.round(p.a * 100), st, Math.round(p.stamina)]);
     }
@@ -1065,12 +1178,12 @@ io.on('connection', socket => {
   socket.on('q', (code, ack) => {
     if (typeof ack !== 'function') return;
     const r = rooms.get(cleanRoom(code));
-    ack(r ? [r.count(0), r.count(1), r.count(2)] : [0, 0, 0]);
+    ack(r ? [r.count(0), r.count(1), r.count(2), r.mode, r.humanGK(0) ? 1 : 0, r.humanGK(1) ? 1 : 0] : [0, 0, 0, 0, 0, 0]);
   });
 
   socket.on('p', ack => { if (typeof ack === 'function') ack(); });
 
-  // Katil: [takma ad, takim(0 kirmizi,1 mavi,2 izleyici), oda, characterId(0-5), oturum anahtari]
+  // Katil: [takma ad, takim(0 kirmizi,1 mavi,2 izleyici), oda, characterId(0-5), oturum anahtari, mevki(1 kaleci)]
   socket.on('j', (data, ack) => {
     if (typeof ack !== 'function' || !Array.isArray(data)) return;
     const team = data[1] === 0 || data[1] === 1 ? data[1] : 2;
@@ -1099,10 +1212,11 @@ io.on('connection', socket => {
     socket.join(room.ch);
     const me = room.add(socket, cleanName(data[0]), team, cleanChar(data[3]));
     me.key = key;
+    if (data[5] === 1) room.setPos(me, 1);
     if (wasOwner) { room.owner = me; room.roster(); }
     socket.data.room = room;
     socket.data.me = me;
-    ack({ id: me.id, team, room: code });
+    ack({ id: me.id, team, room: code, own: room.owner === me });
   });
 
   // Girdi: [aci*100, siddet 0-100, tuslar]  tuslar: 1 = sut, 2 = sprint, 4 = kap, 8 = calim,
@@ -1154,8 +1268,20 @@ io.on('connection', socket => {
     const r = own();
     if (r && r.idle && Array.isArray(d) && int(d[0], 0, 2) && int(d[1], 1, MAX_MINUTES) && int(d[2], 0, MAX_GOALS)) r.configure(d[0], d[1], d[2]);
   });
-  // Bot kaleciler mac sirasinda da acilip kapatilabilir
-  socket.on('b', on => { const r = own(); if (r) { r.bots = on === 1; r.syncKeeper(); r.roster(); } });
+  // Bot yonetimi, mac sirasinda da calisir: { team: 0|1, on: true|false } | { clear: true } | { auto: true }
+  socket.on('manageBots', d => {
+    const r = own();
+    if (!r || !d || typeof d !== 'object') return;
+    if (d.clear) r.botSet = [0, 0];
+    else if (d.auto) r.botSet = [-1, -1];
+    else if (int(d.team, 0, 1)) r.botSet[d.team] = d.on ? 1 : 0;
+    else return;
+    r.syncKeeper(); r.roster();
+  });
+  // Kurallar aninda gecerli olur: [bit, 0|1]
+  socket.on('rule', d => { const r = own(); if (r && Array.isArray(d) && int(d[0], 1, 64) && (d[0] & (d[0] - 1)) === 0) r.setRule(d[0], d[1] === 1); });
+  socket.on('mode', m => { const r = own(); if (r && r.idle && int(m, 0, 1) && m !== r.mode) r.setMode(m); });
+  socket.on('pos', (pos, ack) => { const r = socket.data.room; if (r && int(pos, 0, 1) && typeof ack === 'function') ack(r.setPos(socket.data.me, pos)); });
   socket.on('g', () => { const r = own(); if (r && r.idle && r.live) r.startMatch(); });
   socket.on('x', () => { const r = own(); if (r && !r.idle) r.toWarm(); });
 
